@@ -52,9 +52,10 @@
     "js-yaml": "4.3.2",
     "proxy-addr": "2.0.8",
     "axios": "1.20.0",
-    "follow-redirects": "1.16.1",
+    "cross-spawn": "7.1.2",
+    "follow-redirects": "1.16.3",
     "qs": "6.17.1",
-    "joi": "18.2.9",
+    "joi": "18.3.2",
     "multer": "2.5.0",
     "zod": "4.6.7"
   }
