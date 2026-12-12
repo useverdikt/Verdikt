@@ -26,7 +26,8 @@
     "@vitejs/plugin-react": "^6.1.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "7.18.2",
+    "react-router": "7.18.7",
+    "react-router-dom": "7.18.7",
     "vite": "8.2.4"
   },
   "devDependencies": {
@@ -41,8 +42,11 @@
     "vitest": "4.1.12"
   },
   "overrides": {
+    "cross-spawn": "7.1.2",
+    "react-router": "7.18.7",
+    "react-router-dom": "7.18.7",
     "shell-quote": "1.11.0",
-    "ws": "^8.21.1",
+    "ws": "8.23.2",
     "postcss": "^8.5.18",
     "brace-expansion@1": "1.1.21",
     "brace-expansion@2": "2.1.2",
