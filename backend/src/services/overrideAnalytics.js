@@ -9,22 +9,23 @@ const { queryOne, queryAll, run } = require("../database");
 const { nowIso } = require("../lib/time");
 
 async function computeOverrideAnalytics(workspaceId) {
-  const overrides = await queryAll(
-    `
-    SELECT oh.release_id, oh.approver_name, oh.approver_role, oh.approver_type,
-           oh.justification, oh.metadata_json, oh.created_at,
-           r.version, r.release_type, r.environment, r.status
-    FROM override_history oh
-    LEFT JOIN releases r ON r.id = oh.release_id
-    WHERE r.workspace_id = $1
-    ORDER BY oh.created_at DESC
-  `,
-    [workspaceId]
-  );
+  const [overrides, totalRow] = await Promise.all([
+    queryAll(
+      `
+      SELECT oh.release_id, oh.approver_name, oh.approver_role, oh.approver_type,
+             oh.justification, oh.metadata_json, oh.created_at,
+             r.version, r.release_type, r.environment, r.status
+      FROM override_history oh
+      LEFT JOIN releases r ON r.id = oh.release_id
+      WHERE r.workspace_id = $1
+      ORDER BY oh.created_at DESC
+    `,
+      [workspaceId]
+    ),
+    queryOne("SELECT COUNT(*) AS c FROM releases WHERE workspace_id = $1", [workspaceId])
+  ]);
 
   const total = overrides.length;
-
-  const totalRow = await queryOne("SELECT COUNT(*) AS c FROM releases WHERE workspace_id = $1", [workspaceId]);
   const totalReleases = Number(totalRow?.c ?? 0);
   const overrideRatePct = totalReleases > 0 ? Math.round((total / totalReleases) * 1000) / 10 : 0;
 
@@ -38,23 +39,32 @@ async function computeOverrideAnalytics(workspaceId) {
     .sort((a, b) => b.count - a.count)
     .slice(0, 5);
 
+  // Batch-load the latest SIGNALS_INGESTED audit event per overridden release in 1 query (eliminates N+1).
   const signalFailCounts = {};
-  for (const row of overrides) {
-    const sigAudit = await queryOne(
-      `SELECT details_json FROM audit_events
-      WHERE release_id = $1 AND event_type = 'SIGNALS_INGESTED'
-      ORDER BY id DESC LIMIT 1`,
-      [row.release_id]
-    );
-    if (!sigAudit?.details_json) continue;
-    try {
-      const d = JSON.parse(sigAudit.details_json);
-      const failed = d.failed_signals || d.threshold_failed_signals || [];
-      for (const f of failed) {
-        const sid = f.signal_id || f;
-        signalFailCounts[sid] = (signalFailCounts[sid] || 0) + 1;
-      }
-    } catch (_) {}
+  if (overrides.length > 0) {
+    const releaseIds = [...new Set(overrides.map((o) => o.release_id).filter(Boolean))];
+    const sigAudits = releaseIds.length > 0
+      ? await queryAll(
+          `SELECT DISTINCT ON (release_id) release_id, details_json
+             FROM audit_events
+            WHERE release_id = ANY($1::text[]) AND event_type = 'SIGNALS_INGESTED'
+            ORDER BY release_id, id DESC`,
+          [releaseIds]
+        )
+      : [];
+    const auditByRelease = new Map(sigAudits.map((a) => [a.release_id, a.details_json]));
+    for (const row of overrides) {
+      const detailsJson = auditByRelease.get(row.release_id);
+      if (!detailsJson) continue;
+      try {
+        const d = JSON.parse(detailsJson);
+        const failed = d.failed_signals || d.threshold_failed_signals || [];
+        for (const f of failed) {
+          const sid = f.signal_id || f;
+          signalFailCounts[sid] = (signalFailCounts[sid] || 0) + 1;
+        }
+      } catch (_) {}
+    }
   }
   const topSignals = Object.entries(signalFailCounts)
     .sort((a, b) => b[1] - a[1])

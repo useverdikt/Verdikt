@@ -59,12 +59,6 @@ function validateSignalPayload(rawSignals) {
   };
 }
 
-const INSERT_SCHEMA_SQL = `
-  INSERT INTO signal_schema (workspace_id, signal_id, aliases_json, required, created_at)
-  VALUES ($1, $2, $3, $4, $5)
-  ON CONFLICT(workspace_id, signal_id) DO NOTHING
-`;
-
 async function ensureSignalSchema(workspaceId) {
   const existingRows = await queryAll("SELECT signal_id FROM signal_schema WHERE workspace_id = $1", [workspaceId]);
   const existing = new Set(existingRows.map((r) => r.signal_id));
@@ -72,10 +66,21 @@ async function ensureSignalSchema(workspaceId) {
   const toInsert = [...KNOWN_SIGNAL_IDS].filter((id) => !existing.has(id));
   if (!toInsert.length) return;
 
+  const placeholders = [];
+  const params = [];
+  let p = 1;
+  for (const id of toInsert) {
+    placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4})`);
+    params.push(workspaceId, id, "[]", 0, now);
+    p += 5;
+  }
   await transaction(async (tx) => {
-    for (const id of toInsert) {
-      await tx.run(INSERT_SCHEMA_SQL, [workspaceId, id, "[]", 0, now]);
-    }
+    await tx.run(
+      `INSERT INTO signal_schema (workspace_id, signal_id, aliases_json, required, created_at)
+       VALUES ${placeholders.join(", ")}
+       ON CONFLICT(workspace_id, signal_id) DO NOTHING`,
+      params
+    );
   });
 }
 

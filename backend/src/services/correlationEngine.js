@@ -73,25 +73,6 @@ function pearson(xs, ys) {
   return denom === 0 ? 0 : Math.max(-1, Math.min(1, num / denom));
 }
 
-const UPSERT_CORR_SQL = `
-  INSERT INTO signal_correlations (workspace_id, signal_a, signal_b, correlation, sample_count, computed_at)
-  VALUES ($1, $2, $3, $4, $5, $6)
-  ON CONFLICT(workspace_id, signal_a, signal_b) DO UPDATE SET
-    correlation  = excluded.correlation,
-    sample_count = excluded.sample_count,
-    computed_at  = excluded.computed_at
-`;
-
-const UPSERT_FM_SQL = `
-  INSERT INTO failure_mode_classifications
-    (release_id, workspace_id, failure_mode, confidence, signals_json, computed_at)
-  VALUES ($1, $2, $3, $4, $5, $6)
-  ON CONFLICT(release_id, failure_mode) DO UPDATE SET
-    confidence   = excluded.confidence,
-    signals_json = excluded.signals_json,
-    computed_at  = excluded.computed_at
-`;
-
 async function computeAndPersistCorrelations(workspaceId, windowN = 20) {
   const certReleases = await queryAll(
     `
@@ -106,43 +87,78 @@ async function computeAndPersistCorrelations(workspaceId, windowN = 20) {
 
   if (certReleases.length < 3) return { computed: 0, reason: "insufficient_certified_releases" };
 
+  // Batch-load all signals across the certified release window in one query (eliminates N+1).
+  const releaseIds = certReleases.map((r) => r.id);
+  const relIndexById = new Map(releaseIds.map((id, idx) => [id, idx]));
+  const allSigs = await queryAll(
+    "SELECT release_id, signal_id, value FROM signals WHERE release_id = ANY($1::text[]) ORDER BY id ASC",
+    [releaseIds]
+  );
+  const latestByRel = new Map();
+  for (const s of allSigs) {
+    let seen = latestByRel.get(s.release_id);
+    if (!seen) {
+      seen = {};
+      latestByRel.set(s.release_id, seen);
+    }
+    seen[s.signal_id] = s.value;
+  }
+
   const signalMap = {};
-  for (const rel of certReleases) {
-    const sigs = await queryAll("SELECT signal_id, value FROM signals WHERE release_id = $1 ORDER BY id ASC", [rel.id]);
-    const seen = {};
-    for (const s of sigs) seen[s.signal_id] = s.value;
+  for (const [relId, seen] of latestByRel.entries()) {
+    const relIdx = relIndexById.get(relId);
     for (const [sid, val] of Object.entries(seen)) {
-      if (!signalMap[sid]) signalMap[sid] = [];
-      signalMap[sid].push({ relIdx: certReleases.indexOf(rel), val });
+      if (!signalMap[sid]) signalMap[sid] = new Map();
+      signalMap[sid].set(relIdx, val);
     }
   }
 
   const signalIds = Object.keys(signalMap);
   const pairs = [];
   for (let i = 0; i < signalIds.length; i++) {
+    const a = signalIds[i];
+    const aMap = signalMap[a];
+    if (aMap.size < 3) continue;
     for (let j = i + 1; j < signalIds.length; j++) {
-      const a = signalIds[i],
-        b = signalIds[j];
-      const aVals = signalMap[a],
-        bVals = signalMap[b];
-      const aMap = new Map(aVals.map((v) => [v.relIdx, v.val]));
-      const bMap = new Map(bVals.map((v) => [v.relIdx, v.val]));
-      const shared = [...aMap.keys()].filter((k) => bMap.has(k));
-      if (shared.length < 3) continue;
-      const xs = shared.map((k) => aMap.get(k));
-      const ys = shared.map((k) => bMap.get(k));
+      const b = signalIds[j];
+      const bMap = signalMap[b];
+      if (bMap.size < 3) continue;
+      const xs = [];
+      const ys = [];
+      for (const [k, aVal] of aMap.entries()) {
+        if (bMap.has(k)) {
+          xs.push(aVal);
+          ys.push(bMap.get(k));
+        }
+      }
+      if (xs.length < 3) continue;
       const r = pearson(xs, ys);
-      if (r !== null) pairs.push({ a, b, r, n: shared.length });
+      if (r !== null) pairs.push({ a, b, r, n: xs.length });
     }
   }
 
   const now = nowIso();
   if (pairs.length === 0) return { computed: 0, release_window: certReleases.length };
 
+  // Single multi-row upsert instead of P sequential round-trips.
+  const placeholders = [];
+  const params = [];
+  let p = 1;
+  for (const pair of pairs) {
+    placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4}, $${p + 5})`);
+    params.push(workspaceId, pair.a, pair.b, Math.round(pair.r * 1000) / 1000, pair.n, now);
+    p += 6;
+  }
   await transaction(async (tx) => {
-    for (const p of pairs) {
-      await tx.run(UPSERT_CORR_SQL, [workspaceId, p.a, p.b, Math.round(p.r * 1000) / 1000, p.n, now]);
-    }
+    await tx.run(
+      `INSERT INTO signal_correlations (workspace_id, signal_a, signal_b, correlation, sample_count, computed_at)
+       VALUES ${placeholders.join(", ")}
+       ON CONFLICT(workspace_id, signal_a, signal_b) DO UPDATE SET
+         correlation  = excluded.correlation,
+         sample_count = excluded.sample_count,
+         computed_at  = excluded.computed_at`,
+      params
+    );
   });
 
   return { computed: pairs.length, release_window: certReleases.length };
@@ -184,17 +200,25 @@ async function classifyFailureModes(releaseId, workspaceId, failedSignalIds) {
 
   if (classifications.length === 0) return [];
 
+  const placeholders = [];
+  const params = [];
+  let p = 1;
+  for (const c of classifications) {
+    placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4}, $${p + 5})`);
+    params.push(releaseId, workspaceId, c.failure_mode, c.confidence, JSON.stringify(c.matched_signals), now);
+    p += 6;
+  }
   await transaction(async (tx) => {
-    for (const c of classifications) {
-      await tx.run(UPSERT_FM_SQL, [
-        releaseId,
-        workspaceId,
-        c.failure_mode,
-        c.confidence,
-        JSON.stringify(c.matched_signals),
-        now
-      ]);
-    }
+    await tx.run(
+      `INSERT INTO failure_mode_classifications
+         (release_id, workspace_id, failure_mode, confidence, signals_json, computed_at)
+       VALUES ${placeholders.join(", ")}
+       ON CONFLICT(release_id, failure_mode) DO UPDATE SET
+         confidence   = excluded.confidence,
+         signals_json = excluded.signals_json,
+         computed_at  = excluded.computed_at`,
+      params
+    );
   });
 
   return classifications.sort((a, b) => b.confidence - a.confidence);

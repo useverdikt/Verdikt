@@ -3,6 +3,7 @@
 const { run } = require("../../database");
 const { queryOne } = require("../../database");
 const { parseRequestBody } = require("../../lib/requestValidation");
+const { toFiniteNumberOrNull } = require("../../lib/numberParse");
 const { validateWorkspaceSlug } = require("../../lib/workspaceSlug");
 const { validateSlackWebhookUrl } = require("../../lib/outboundUrl");
 const {
@@ -85,8 +86,9 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
         : typeof escalation_notify_email === "string"
           ? escalation_notify_email.trim().slice(0, 500) || null
           : current.escalation_notify_email;
-    const nextSlaHours = Number.isFinite(Number(escalation_sla_hours))
-      ? Math.max(1, Math.min(168, Number(escalation_sla_hours)))
+    const parsedSlaHours = toFiniteNumberOrNull(escalation_sla_hours);
+    const nextSlaHours = parsedSlaHours != null
+      ? Math.max(1, Math.min(168, parsedSlaHours))
       : Number(current.escalation_sla_hours ?? 24);
     const currentPublic = current.public_cert_records !== false && current.public_cert_records !== 0;
     const nextPublicCertRecords = typeof public_cert_records === "boolean" ? public_cert_records : currentPublic;

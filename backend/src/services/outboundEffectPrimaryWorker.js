@@ -1,6 +1,7 @@
 "use strict";
 
 const { queryOne, run } = require("../database");
+const { toFiniteNumberOrNull } = require("../lib/numberParse");
 const { writeAudit } = require("./audit");
 const { log, inc } = require("../lib/observability");
 const {
@@ -197,8 +198,9 @@ async function processDueOutboundPrimaryEffects({
   incFn = inc
 } = {}) {
   const owner = batchOwner(workerId);
-  const attemptsLimit = Number.isFinite(Number(maxAttempts))
-    ? Math.min(20, Math.max(1, Math.floor(Number(maxAttempts))))
+  const parsedAttempts = toFiniteNumberOrNull(maxAttempts);
+  const attemptsLimit = parsedAttempts != null
+    ? Math.min(20, Math.max(1, Math.floor(parsedAttempts)))
     : DEFAULT_MAX_ATTEMPTS;
   const claimed = await claimFn({
     limit,

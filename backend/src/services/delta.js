@@ -129,18 +129,32 @@ async function analyzeReleaseDeltas({ workspaceId, releaseId, releaseRow, latest
   };
 }
 
-async function persistReleaseDeltas(releaseId, pendingInserts) {
-  const insertSql = `INSERT INTO release_deltas (
-      release_id, workspace_id, signal_id, baseline_release_id, baseline_value, current_value,
-      max_allowed_drop, drop_amount, passed, computed_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`;
-
-  await transaction(async (tx) => {
-    await tx.run("DELETE FROM release_deltas WHERE release_id = $1", [releaseId]);
+async function persistReleaseDeltas(releaseId, pendingInserts, tx = null) {
+  const writeDeltas = async (client) => {
+    await client.run("DELETE FROM release_deltas WHERE release_id = $1", [releaseId]);
+    if (!pendingInserts || pendingInserts.length === 0) return;
+    const placeholders = [];
+    const params = [];
+    let p = 1;
     for (const args of pendingInserts) {
-      await tx.run(insertSql, args);
+      placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4}, $${p + 5}, $${p + 6}, $${p + 7}, $${p + 8}, $${p + 9})`);
+      params.push(...args);
+      p += 10;
     }
-  });
+    await client.run(
+      `INSERT INTO release_deltas (
+        release_id, workspace_id, signal_id, baseline_release_id, baseline_value, current_value,
+        max_allowed_drop, drop_amount, passed, computed_at
+      ) VALUES ${placeholders.join(", ")}`,
+      params
+    );
+  };
+
+  if (tx) {
+    await writeDeltas(tx);
+  } else {
+    await transaction(writeDeltas);
+  }
 }
 
 async function listReleaseDeltas(releaseId) {

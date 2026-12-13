@@ -73,17 +73,28 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
   };
   const reason = reasonByStatus[release.status] || `release status is ${release.status}`;
 
-  const [policy, intelligence, trajectoryInfo, remediationDebt, evidence] = await Promise.all([
-    getWorkspacePolicy(release.workspace_id),
-    getReleaseIntelligence(releaseId),
-    computeReleaseTrajectory({
-      workspaceId: release.workspace_id,
-      releaseId,
-      releaseRow: release
-    }),
-    getWorkspaceRemediationDebt(release.workspace_id),
-    resolveGateEvidence(release)
-  ]);
+  const isEmergencyRelease = isEmergencyReleaseType(release.release_type);
+
+  const [policy, intelligence, trajectoryInfo, remediationDebt, evidence, incidentCorroboration, calibration] =
+    await Promise.all([
+      getWorkspacePolicy(release.workspace_id),
+      getReleaseIntelligence(releaseId),
+      computeReleaseTrajectory({
+        workspaceId: release.workspace_id,
+        releaseId,
+        releaseRow: release
+      }),
+      getWorkspaceRemediationDebt(release.workspace_id),
+      resolveGateEvidence(release),
+      isEmergencyRelease ? getWorkspaceIncidentCorroboration(release.workspace_id) : null,
+      buildGateCalibrationContext(release.workspace_id).catch((err) => {
+        log("error", "gate_calibration_failed", {
+          workspaceId: release.workspace_id,
+          error: String(err?.message || err).slice(0, 200)
+        });
+        return null;
+      })
+    ]);
 
   const { thresholdMap, latest, snapshot, source: evidenceSource } = evidence;
   // Live maps are still returned when a cert snapshot is missing so blockers /
@@ -99,10 +110,6 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
   // live incident without being blocked by the circuit breaker. Strict mode
   // normally requires CERTIFIED without override; emergency hotfixes with
   // corroborated incident context may still merge on override.
-  const isEmergencyRelease = isEmergencyReleaseType(release.release_type);
-  const incidentCorroboration = isEmergencyRelease
-    ? await getWorkspaceIncidentCorroboration(release.workspace_id)
-    : null;
   const { gateAllowed, strictBlocked, blockedByRemediationDebt } = computeGateAllowance({
     status: release.status,
     mode,
@@ -123,21 +130,23 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
     });
   }
 
-  const failedSignals = await resolveGateFailedSignals({
-    intelligence,
-    release,
-    latest,
-    thresholdMap,
-    evidenceSource
-  });
+  const [failedSignals, missingRequiredSignals] = await Promise.all([
+    resolveGateFailedSignals({
+      intelligence,
+      release,
+      latest,
+      thresholdMap,
+      evidenceSource
+    }),
+    getMissingRequiredSignals(
+      release.workspace_id,
+      releaseId,
+      latest,
+      release,
+      thresholdMap
+    )
+  ]);
   const blockingSignals = failedSignals.map((f) => f.signal_id).filter(Boolean);
-  const missingRequiredSignals = await getMissingRequiredSignals(
-    release.workspace_id,
-    releaseId,
-    latest,
-    release,
-    thresholdMap
-  );
   const collectionAgeMs = computeCollectionAgeMs(release);
   const prodLocked = release.status === "UNCERTIFIED" && isProdEnvironment(release.environment);
   const action = computeGateAction({
@@ -206,16 +215,6 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
         snapshot
       )
     : null;
-
-  let calibration = null;
-  try {
-    calibration = await buildGateCalibrationContext(release.workspace_id);
-  } catch (err) {
-    log("error", "gate_calibration_failed", {
-      workspaceId: release.workspace_id,
-      error: String(err?.message || err).slice(0, 200)
-    });
-  }
 
   if (!skipAudit) {
     await writeGateAuditIfNeeded({
