@@ -1,5 +1,7 @@
 "use strict";
 
+const { toFiniteNumberOrNull } = require("./numberParse");
+
 function normalizeCommitSha(sha) {
   const s = String(sha || "").trim().toLowerCase();
   if (!s) return null;
@@ -24,6 +26,8 @@ function pickReleaseForIngestFromList(
   { release_id, release_ref, version, commit_sha, pr_number, github_owner, github_repo, prefer_collecting = true }
 ) {
   const list = Array.isArray(releases) ? releases : [];
+  const sortNewestFirst = (rows) =>
+    [...rows].sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
   const sortCollectingFirst = (rows) =>
     [...rows].sort((a, b) => {
       const aC = a.status === "COLLECTING" ? 0 : 1;
@@ -41,26 +45,24 @@ function pickReleaseForIngestFromList(
   if (sha) {
     const owner = String(github_owner || "").trim().toLowerCase() || null;
     const repo = String(github_repo || "").trim().toLowerCase() || null;
-    const pr = Number.isFinite(Number(pr_number)) ? Number(pr_number) : null;
-    let candidates = list.filter((r) => r.commit_sha != null);
+    const pr = toFiniteNumberOrNull(pr_number);
+    let candidates = list.filter((r) => r.commit_sha != null && commitShaMatches(r.commit_sha, sha));
     if (owner && repo) {
       candidates = candidates.filter(
         (r) => String(r.github_owner || "").toLowerCase() === owner && String(r.github_repo || "").toLowerCase() === repo
       );
     }
-    if (pr != null) candidates = candidates.filter((r) => Number(r.pr_number) === pr);
-    const ordered = prefer_collecting ? sortCollectingFirst(candidates).slice(0, 20) : candidates.slice(0, 20);
-    for (const row of ordered) {
-      if (commitShaMatches(row.commit_sha, sha)) return row;
-    }
+    if (pr != null) candidates = candidates.filter((r) => toFiniteNumberOrNull(r.pr_number) === pr);
+    const ordered = prefer_collecting ? sortCollectingFirst(candidates) : sortNewestFirst(candidates);
+    if (ordered.length > 0) return ordered[0];
     // A supplied SHA is an integrity boundary. Never fall back to another
     // release for the same PR/ref/version when the requested commit is absent.
     return null;
   }
 
-  const prOnly = Number.isFinite(Number(pr_number)) ? Number(pr_number) : null;
+  const prOnly = toFiniteNumberOrNull(pr_number);
   if (prOnly != null) {
-    const byPr = sortCollectingFirst(list.filter((r) => Number(r.pr_number) === prOnly))[0];
+    const byPr = sortCollectingFirst(list.filter((r) => toFiniteNumberOrNull(r.pr_number) === prOnly))[0];
     if (byPr) return byPr;
   }
 

@@ -18,11 +18,17 @@ blockedIps.addSubnet("198.18.0.0", 15, "ipv4");
 blockedIps.addSubnet("198.51.100.0", 24, "ipv4");
 blockedIps.addSubnet("203.0.113.0", 24, "ipv4");
 blockedIps.addSubnet("224.0.0.0", 4, "ipv4");
+blockedIps.addSubnet("240.0.0.0", 4, "ipv4");
 blockedIps.addAddress("255.255.255.255", "ipv4");
 blockedIps.addAddress("::", "ipv6");
 blockedIps.addAddress("::1", "ipv6");
+blockedIps.addSubnet("100::", 64, "ipv6");
+blockedIps.addSubnet("2001:10::", 28, "ipv6");
+blockedIps.addSubnet("2001:20::", 28, "ipv6");
+blockedIps.addSubnet("2001:db8::", 32, "ipv6");
 blockedIps.addSubnet("fc00::", 7, "ipv6");
 blockedIps.addSubnet("fe80::", 10, "ipv6");
+blockedIps.addSubnet("fec0::", 10, "ipv6");
 blockedIps.addSubnet("ff00::", 8, "ipv6");
 
 function stripIpDecorations(ip) {
@@ -54,7 +60,8 @@ function expandIPv6(ip) {
   if (missing < 0) return null;
   const groups = halves.length === 2 ? [...head, ...Array(missing).fill("0"), ...tail] : head;
   if (groups.length !== 8) return null;
-  const parsed = groups.map((group) => Number.parseInt(group || "0", 16));
+  if (groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return null;
+  const parsed = groups.map((group) => Number.parseInt(group, 16));
   if (parsed.some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) return null;
   return parsed;
 }
@@ -66,17 +73,31 @@ function ipv4FromWords(hi, lo) {
 function embeddedPrivateIPv4(groups) {
   if (!groups) return false;
   const zeros = (count) => groups.slice(0, count).every((n) => n === 0);
+  // IPv4-mapped (::ffff:0:0/96)
   if (zeros(5) && groups[5] === 0xffff) {
     return isPrivateOrLocalIp(ipv4FromWords(groups[6], groups[7]));
   }
+  // IPv4-translated (::ffff:0:0:0/96, RFC 2765)
+  if (zeros(4) && groups[4] === 0xffff && groups[5] === 0) {
+    return isPrivateOrLocalIp(ipv4FromWords(groups[6], groups[7]));
+  }
+  // IPv4-compatible (::/96)
   if (zeros(6)) {
     return isPrivateOrLocalIp(ipv4FromWords(groups[6], groups[7]));
   }
+  // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
   if (groups[0] === 0x64 && groups[1] === 0xff9b && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0) {
     return isPrivateOrLocalIp(ipv4FromWords(groups[6], groups[7]));
   }
   if (groups[0] === 0x64 && groups[1] === 0xff9b && groups[2] === 1) return true;
+  // 6to4 (2002::/16)
   if (groups[0] === 0x2002) return isPrivateOrLocalIp(ipv4FromWords(groups[1], groups[2]));
+  // Teredo (2001:0000::/32): server IPv4 in groups[2..3], inverted client IPv4 in groups[6..7]
+  if (groups[0] === 0x2001 && groups[1] === 0) {
+    const serverIp = ipv4FromWords(groups[2], groups[3]);
+    const clientIp = ipv4FromWords(groups[6] ^ 0xffff, groups[7] ^ 0xffff);
+    return isPrivateOrLocalIp(serverIp) || isPrivateOrLocalIp(clientIp);
+  }
   return false;
 }
 

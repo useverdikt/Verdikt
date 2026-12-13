@@ -173,26 +173,6 @@ async function evaluateReleaseAfterSignalIngest(release, releaseId, source, inpu
 
   // ── Compute verdict ───────────────────────────────────────────────────────
   const verdict = await computeVerdict(release.workspace_id, releaseId, latest, release, thresholdMap);
-  if (verdict.deltaAnalysis) {
-    await persistReleaseDeltas(releaseId, verdict.deltaAnalysis.pendingInserts);
-    const regFailCount = verdict.deltaAnalysis.failures.filter(
-      (f) => f.failure_kind === "regression" || (f.rule && String(f.rule).startsWith("regression:"))
-    ).length;
-    await writeAudit({
-      workspaceId: release.workspace_id,
-      releaseId,
-      eventType: "DELTAS_COMPUTED",
-      actorType: "SYSTEM",
-      actorName: "delta_engine",
-      details: {
-        snapshot_row_count: verdict.deltaAnalysis.snapshot.length,
-        regression_failure_count: regFailCount,
-        no_prior_certified_baseline: verdict.deltaAnalysis.no_prior_certified_baseline === true,
-        baseline_release_id: verdict.deltaAnalysis.baseline_release_id ?? null
-      }
-    });
-  }
-
   const deltaResult = verdict.deltaAnalysis || { failures: [], snapshot: [] };
   const thresholdFailedSignals = verdict.failed_signals;
   const missingSignalFails = [];
@@ -213,7 +193,6 @@ async function evaluateReleaseAfterSignalIngest(release, releaseId, source, inpu
 
   const failedSignals = [...thresholdFailedSignals, ...missingSignalFails];
   const nextStatus = failedSignals.length === 0 ? "CERTIFIED" : "UNCERTIFIED";
-  const certLike = new Set(["CERTIFIED", "CERTIFIED_WITH_OVERRIDE"]);
 
   // ── Build deterministic intelligence ─────────────────────────────────────
   const deltaCtx = verdict.deltaAnalysis != null
@@ -282,6 +261,29 @@ async function evaluateReleaseAfterSignalIngest(release, releaseId, source, inpu
       { verdict: deterministicIntelligence, trace },
       tx
     );
+    // Persist deltas atomically under the release lock so skipped evaluations
+    // never overwrite release_deltas or append phantom DELTAS_COMPUTED audits.
+    if (verdict.deltaAnalysis) {
+      await persistReleaseDeltas(releaseId, verdict.deltaAnalysis.pendingInserts, tx);
+      const regFailCount = verdict.deltaAnalysis.failures.filter(
+        (f) => f.failure_kind === "regression" || (f.rule && String(f.rule).startsWith("regression:"))
+      ).length;
+      await writeAudit({
+        workspaceId: release.workspace_id,
+        releaseId,
+        eventType: "DELTAS_COMPUTED",
+        actorType: "SYSTEM",
+        actorName: "delta_engine",
+        details: {
+          snapshot_row_count: verdict.deltaAnalysis.snapshot.length,
+          regression_failure_count: regFailCount,
+          no_prior_certified_baseline: verdict.deltaAnalysis.no_prior_certified_baseline === true,
+          baseline_release_id: verdict.deltaAnalysis.baseline_release_id ?? null
+        },
+        tx
+      });
+    }
+
     // Frozen evidence commits with the verdict so the gate never sees a
     // certified release without its snapshot.
     await certificationSnapshots.persistCertificationSnapshot({
@@ -293,21 +295,6 @@ async function evaluateReleaseAfterSignalIngest(release, releaseId, source, inpu
       tx
     });
 
-    if (prevStatus !== nextStatus && certLike.has(prevStatus) && nextStatus === "UNCERTIFIED") {
-      await writeAudit({
-        workspaceId: release.workspace_id,
-        releaseId,
-        eventType: "VERDICT_CHANGED",
-        actorType: "SYSTEM",
-        actorName: "verdict_engine",
-        details: {
-          from_status: prevStatus,
-          to_status: nextStatus,
-          summary: `Certification regressed from ${prevStatus} to ${nextStatus}.`
-        },
-        tx
-      });
-    }
     await writeAudit({
       workspaceId: release.workspace_id,
       releaseId,
@@ -408,5 +395,6 @@ module.exports = {
   // llmAssist
   maybeEnrichSuggestionReason,
   // orchestrator
+  evaluationSkipReason,
   evaluateReleaseAfterSignalIngest
 };

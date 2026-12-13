@@ -69,25 +69,36 @@ async function simulateThresholds(workspaceId, proposedThresholds, opts = {}) {
   const results = [];
   let flipCount = 0;
 
+  // Precompute merged proposed threshold map once outside the per-release loop.
+  const mergedProposed = { ...currentThresholds };
+  for (const [signalId, rule] of Object.entries(normalizedProposed)) {
+    mergedProposed[signalId] = {
+      min: rule.min ?? currentThresholds[signalId]?.min ?? null,
+      max: rule.max ?? currentThresholds[signalId]?.max ?? null
+    };
+  }
+
+  // Batch-load all signals for every release in a single query (eliminates N+1).
+  const releaseIdList = releases.map((r) => r.id);
+  const allSignalRows = await queryAll(
+    "SELECT release_id, signal_id, value FROM signals WHERE release_id = ANY($1::text[]) ORDER BY id ASC",
+    [releaseIdList]
+  );
+  const signalsByRelease = new Map();
+  for (const r of allSignalRows) {
+    let m = signalsByRelease.get(r.release_id);
+    if (!m) {
+      m = {};
+      signalsByRelease.set(r.release_id, m);
+    }
+    m[r.signal_id] = r.value;
+  }
+
   for (const release of releases) {
-    // Build latest signal map for this release
-    const signalRows = await queryAll("SELECT signal_id, value FROM signals WHERE release_id = $1 ORDER BY id ASC", [
-      release.id
-    ]);
-    const signalMap = {};
-    for (const r of signalRows) signalMap[r.signal_id] = r.value;
+    const signalMap = signalsByRelease.get(release.id) || {};
 
     // Evaluate with current thresholds
     const currentResult = evaluateWithThresholds(release, signalMap, currentThresholds);
-
-    // Evaluate with proposed thresholds (merge: only override specified signals)
-    const mergedProposed = { ...currentThresholds };
-    for (const [signalId, rule] of Object.entries(normalizedProposed)) {
-      mergedProposed[signalId] = {
-        min: rule.min ?? currentThresholds[signalId]?.min ?? null,
-        max: rule.max ?? currentThresholds[signalId]?.max ?? null
-      };
-    }
     const proposedResult = evaluateWithThresholds(release, signalMap, mergedProposed);
 
     const wouldFlip = currentResult.verdict !== proposedResult.verdict;
@@ -185,13 +196,12 @@ function evaluateWithThresholds(release, signalMap, thresholds) {
     }
   }
 
-  // Delta-based thresholds (simple: check _delta signals if present)
+  // Delta-based thresholds: only compare when a delta signal value itself is present
+  // (never compare a raw base signal score against a max-allowed-drop delta threshold).
   for (const [signalId, threshold] of Object.entries(thresholds)) {
     if (!String(signalId).endsWith("_delta")) continue;
-    const baseSignalId = signalId.replace(/_delta$/, "");
-    const value = signalMap[baseSignalId];
-    if (value == null || !Number.isFinite(value)) continue;
-    const delta = value; // delta signals in map are already delta values when ingest from delta system
+    const delta = signalMap[signalId];
+    if (delta == null || !Number.isFinite(delta)) continue;
     if (threshold.max != null && delta > threshold.max) {
       failedSignals.push({ signal_id: signalId, value: delta, failure_kind: "delta_threshold", threshold: threshold.max });
     }

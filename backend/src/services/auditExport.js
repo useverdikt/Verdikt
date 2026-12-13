@@ -2,7 +2,7 @@
 
 const { queryAll } = require("../database");
 const { nowIso } = require("../lib/time");
-const { verifyAuditIntegrity } = require("./auditIntegrity");
+const { verifyAuditExportChain } = require("@useverdikt/shared/auditChain");
 const { getLatestPublicAnchor } = require("./auditAnchor");
 
 const EXPORT_VERSION = 1;
@@ -98,18 +98,15 @@ function mapExportEvent(row) {
 }
 
 async function buildWorkspaceAuditExport(workspaceId, format = "json") {
-  const [events, integrity] = await Promise.all([
+  const [events, chainAnchor] = await Promise.all([
     listWorkspaceAuditEvents(workspaceId),
-    verifyAuditIntegrity(workspaceId)
+    getLatestPublicAnchor(workspaceId).catch(() => null)
   ]);
-  let chainAnchor = null;
-  try {
-    chainAnchor = await getLatestPublicAnchor(workspaceId);
-  } catch {
-    chainAnchor = null;
-  }
   const exportedAt = nowIso();
   const mapped = events.map(mapExportEvent);
+  // Compute integrity over the exact exported snapshot (1 DB scan instead of 2,
+  // and guarantees event_count === integrity_at_export.total under concurrent writes).
+  const integrity = verifyAuditExportChain(mapped, { expectedWorkspaceId: workspaceId });
   const envelope = {
     export_version: EXPORT_VERSION,
     workspace_id: workspaceId,

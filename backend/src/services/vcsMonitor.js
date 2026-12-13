@@ -16,6 +16,7 @@
 
 const { queryOne, queryAll, run } = require("../database");
 const { nowIso } = require("../lib/time");
+const { toFiniteNumberOrNull } = require("../lib/numberParse");
 const { log, inc } = require("../lib/observability");
 const { getVcsIntegration, githubRepoApiUrl } = require("./vcsWriteback");
 const { ingestProductionSignals } = require("./productionFeedback");
@@ -220,7 +221,7 @@ async function scanWindow(window) {
         : await scanGitLab(cfg, commit_sha, pr_number, monitoring_start, monitoring_end);
   } catch (err) {
     inc("vcs_monitor_scan_failed");
-    const providerStatus = Number.isFinite(Number(err?.status)) ? Number(err.status) : null;
+    const providerStatus = toFiniteNumberOrNull(err?.status);
     const terminalProviderError =
       providerStatus != null &&
       providerStatus >= 400 &&

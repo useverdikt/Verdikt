@@ -199,7 +199,9 @@ export function verifyAnchorAgainstChain(anchor, chainResult, { requireSignature
     errors.push("unknown_anchor_schema");
   }
   if (!chainResult?.valid) errors.push("chain_invalid");
-  if (anchor.tip_row_hash && chainResult.tip_row_hash && anchor.tip_row_hash !== chainResult.tip_row_hash) {
+  if (!anchor.tip_row_hash) {
+    if (chainResult?.tip_row_hash) errors.push("anchor_tip_missing");
+  } else if (chainResult?.tip_row_hash && anchor.tip_row_hash !== chainResult.tip_row_hash) {
     errors.push("anchor_tip_mismatch");
   }
   if (anchor.event_count != null && Number(anchor.event_count) !== Number(chainResult.total)) {
@@ -208,15 +210,17 @@ export function verifyAnchorAgainstChain(anchor, chainResult, { requireSignature
 
   let signature = "skipped";
   const algorithm = String(anchor.algorithm || "").toLowerCase();
-  const payload =
-    anchor.signed_payload ||
-    buildAnchorPayload({
-      workspaceId: anchor.workspace_id,
-      tipEventId: anchor.tip_event_id,
-      tipRowHash: anchor.tip_row_hash,
-      eventCount: anchor.event_count,
-      anchoredAt: anchor.anchored_at
-    });
+  const expectedPayload = buildAnchorPayload({
+    workspaceId: anchor.workspace_id,
+    tipEventId: anchor.tip_event_id,
+    tipRowHash: anchor.tip_row_hash,
+    eventCount: anchor.event_count,
+    anchoredAt: anchor.anchored_at
+  });
+  if (anchor.signed_payload && anchor.signed_payload !== expectedPayload) {
+    errors.push("anchor_signed_payload_mismatch");
+  }
+  const payload = anchor.signed_payload || expectedPayload;
   if (isEd25519Algorithm(algorithm)) {
     if (!anchor.public_key_pem || !anchor.signature) {
       signature = "invalid";

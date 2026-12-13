@@ -20,8 +20,6 @@ const {
 // RETURNING id lets us detect the race-loser (concurrent first-time requests
 // that both passed the route-level pre-check) so we can short-circuit to a
 // read-only replay and skip the downstream audit + verdict re-evaluation.
-const INSERT_SIGNALS_SQL =
-  "INSERT INTO signals (release_id, signal_id, value, source, created_at, idempotency_key) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING id";
 
 /**
  * Shared persistence and evaluation path for release signals. Route-specific
@@ -77,17 +75,22 @@ async function ingestReleaseSignals({
         error.details = { status: locked.status, environment: locked.environment || null };
         throw error;
       }
+      const ts = nowIso();
+      const placeholders = [];
+      const params = [];
+      let p = 1;
       for (const [signalId, value] of acceptedEntries) {
-        const result = await tx.query(INSERT_SIGNALS_SQL, [
-          release.id,
-          signalId,
-          value,
-          source,
-          nowIso(),
-          idempotencyKey
-        ]);
-        if (result.rows?.length > 0) insertedCount += 1;
+        placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4}, $${p + 5})`);
+        params.push(release.id, signalId, value, source, ts, idempotencyKey);
+        p += 6;
       }
+      const result = await tx.query(
+        `INSERT INTO signals (release_id, signal_id, value, source, created_at, idempotency_key)
+         VALUES ${placeholders.join(", ")}
+         ON CONFLICT DO NOTHING RETURNING id`,
+        params
+      );
+      insertedCount = result.rows?.length || 0;
     });
   }
 

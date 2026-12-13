@@ -1,8 +1,14 @@
 "use strict";
 
 const crypto = require("crypto");
-const { queryOne, queryAll, run, transaction } = require("../database");
+const { queryOne, run, transaction } = require("../database");
 const { nowIso, toIsoPlusMinutes } = require("../lib/time");
+const { toFiniteNumberOrNull } = require("../lib/numberParse");
+const {
+  normalizeCommitSha,
+  commitShaMatches,
+  pickReleaseForIngestFromList
+} = require("../lib/releaseIngestPick");
 const { writeAudit } = require("./audit");
 const { writeVcsStatus } = require("./vcsWriteback");
 const { DEFAULT_COLLECTION_WINDOW_MINUTES } = require("../config");
@@ -40,24 +46,6 @@ function scheduleCollectingVcsWriteback(release) {
   void writeVcsStatus(release, []).catch((err) =>
     console.error(`[vcs_writeback] collecting status for ${release.id}:`, err?.message || err)
   );
-}
-
-function normalizeCommitSha(sha) {
-  const s = String(sha || "").trim().toLowerCase();
-  if (!s) return null;
-  return s;
-}
-
-function commitShaMatches(stored, candidate) {
-  const a = normalizeCommitSha(stored);
-  const b = normalizeCommitSha(candidate);
-  if (!a || !b) return false;
-  if (a === b) return true;
-  const minLen = 7;
-  if (a.length >= minLen && b.length >= minLen) {
-    if (a.startsWith(b) || b.startsWith(a)) return true;
-  }
-  return false;
 }
 
 function extractCommitShaFromMetadata(meta) {
@@ -158,10 +146,17 @@ async function resolveReleaseForWorkspaceIngest(
   if (sha) {
     const owner = String(github_owner || "").trim().toLowerCase() || null;
     const repo = String(github_repo || "").trim().toLowerCase() || null;
-    const pr = Number.isFinite(Number(pr_number)) ? Number(pr_number) : null;
+    const pr = toFiniteNumberOrNull(pr_number);
 
-    let sql = `SELECT * FROM releases WHERE workspace_id = $1 AND commit_sha IS NOT NULL`;
-    const params = [workspaceId];
+    let sql = `SELECT * FROM releases
+      WHERE workspace_id = $1
+        AND commit_sha IS NOT NULL
+        AND (
+              LOWER(commit_sha) = $2
+           OR (LENGTH(commit_sha) >= 7 AND LENGTH($2) >= 7
+               AND (starts_with(LOWER(commit_sha), $2) OR starts_with($2, LOWER(commit_sha))))
+            )`;
+    const params = [workspaceId, sha];
 
     if (owner && repo) {
       sql += ` AND LOWER(github_owner) = $${params.length + 1} AND LOWER(github_repo) = $${params.length + 2}`;
@@ -173,20 +168,18 @@ async function resolveReleaseForWorkspaceIngest(
     }
 
     sql += prefer_collecting
-      ? ` ORDER BY CASE WHEN status = 'COLLECTING' THEN 0 ELSE 1 END, created_at DESC LIMIT 20`
-      : ` ORDER BY created_at DESC LIMIT 20`;
+      ? ` ORDER BY CASE WHEN status = 'COLLECTING' THEN 0 ELSE 1 END, created_at DESC LIMIT 1`
+      : ` ORDER BY created_at DESC LIMIT 1`;
 
-    const candidates = await queryAll(sql, params);
-    for (const row of candidates) {
-      if (commitShaMatches(row.commit_sha, sha)) return row;
-    }
+    const match = await queryOne(sql, params);
+    if (match) return match;
 
     // A supplied SHA is an integrity boundary. Never fall back to another
     // release for the same PR/ref/version when the requested commit is absent.
     return null;
   }
 
-  const prOnly = Number.isFinite(Number(pr_number)) ? Number(pr_number) : null;
+  const prOnly = toFiniteNumberOrNull(pr_number);
   if (prOnly != null) {
     const byPr = await queryOne(
       `SELECT * FROM releases WHERE workspace_id = $1 AND pr_number = $2
@@ -216,8 +209,6 @@ async function resolveReleaseForWorkspaceIngest(
 
   return null;
 }
-
-const { pickReleaseForIngestFromList } = require("../lib/releaseIngestPick");
 
 async function claimReleaseIdempotency(idempotencyKey, provisionalReleaseId, tx = null) {
   const runFn = tx ? tx.run.bind(tx) : run;
@@ -287,7 +278,7 @@ async function openReleaseSession({
   const repo = githubRepo || mappings.repo || null;
   const branch = githubBranch || mappings.branch || null;
   const sha = normalizeCommitSha(commitSha);
-  const pr = Number.isFinite(Number(prNumber)) ? Number(prNumber) : null;
+  const pr = toFiniteNumberOrNull(prNumber);
 
   if (key) {
     try {

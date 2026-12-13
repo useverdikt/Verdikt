@@ -3,6 +3,7 @@
 const crypto = require("crypto");
 const { queryOne, queryAll, run, transaction } = require("../database");
 const { nowIso, toIsoPlusMinutes } = require("../lib/time");
+const { toFiniteNumberOrNull } = require("../lib/numberParse");
 const { writeAudit } = require("./audit");
 const { getWorkspacePolicy } = require("./workspaceConfig");
 const { sendEscalationRequestedEmail, sendEscalationSlaReminderEmail } = require("./email");
@@ -85,8 +86,9 @@ async function createEscalationRequest({
   releaseStatus
 }) {
   const policy = await getWorkspacePolicy(workspaceId);
-  const slaHours = Number.isFinite(Number(policy?.escalation_sla_hours))
-    ? Math.max(1, Math.min(168, Number(policy.escalation_sla_hours)))
+  const parsedSla = toFiniteNumberOrNull(policy?.escalation_sla_hours);
+  const slaHours = parsedSla != null
+    ? Math.max(1, Math.min(168, parsedSla))
     : 24;
   const id = `esc_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
   const now = nowIso();

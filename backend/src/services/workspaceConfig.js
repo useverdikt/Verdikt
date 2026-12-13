@@ -34,55 +34,12 @@ function isDefaultRequiredSignal(signalId) {
 
 async function ensureWorkspaceSeeded(workspaceId) {
   if (workspaceSeedDone.has(workspaceId)) return;
-  await seedThresholds(workspaceId);
-  await seedWorkspacePolicy(workspaceId);
-  await ensureInboundWebhookSecret(workspaceId);
-  await ensureWorkspaceSignalDefinitions(workspaceId);
+  await Promise.all([
+    seedWorkspacePolicy(workspaceId),
+    ensureInboundWebhookSecret(workspaceId),
+    ensureWorkspaceSignalDefinitions(workspaceId)
+  ]);
   workspaceSeedDone.add(workspaceId);
-}
-
-async function seedThresholds(workspaceId) {
-  const row = await queryOne("SELECT COUNT(*) AS c FROM thresholds WHERE workspace_id = $1", [workspaceId]);
-  const c = Number(row?.c ?? 0);
-  if (c > 0) return;
-  // New workspaces start with no threshold rows — signals are added when adopted from the library or created custom.
-}
-
-async function ensureMissingThresholdRows(workspaceId) {
-  const definitionRows = await queryAll(
-    "SELECT signal_id FROM workspace_signal_definitions WHERE workspace_id = $1 AND detached_at IS NULL",
-    [workspaceId]
-  ).catch(() => []);
-  const defaults = sharedPkg.getDefaultThresholdSeedRows();
-  const existingRows = await queryAll(
-    "SELECT signal_id, min_value, max_value FROM thresholds WHERE workspace_id = $1",
-    [workspaceId]
-  );
-  const existing = new Map(existingRows.map((r) => [r.signal_id, r]));
-  const insertSql =
-    "INSERT INTO thresholds (workspace_id, signal_id, min_value, max_value, required_for_certification) VALUES ($1, $2, $3, $4, $5)";
-  const updateSql =
-    "UPDATE thresholds SET min_value = $1, max_value = $2 WHERE workspace_id = $3 AND signal_id = $4";
-
-  const seedRows =
-    definitionRows.length > 0
-      ? defaults.filter(([signalId]) => definitionRows.some((d) => d.signal_id === signalId))
-      : [];
-
-  await transaction(async (tx) => {
-    for (const row of seedRows) {
-      const [signalId, min, max] = row;
-      const cur = existing.get(signalId);
-      const required = isDefaultRequiredSignal(signalId) ? 1 : 0;
-      if (!cur) {
-        await tx.run(insertSql, [workspaceId, signalId, min, max, required]);
-        continue;
-      }
-      if (cur.min_value == null && cur.max_value == null && (min != null || max != null)) {
-        await tx.run(updateSql, [min, max, workspaceId, signalId]);
-      }
-    }
-  });
 }
 
 async function seedWorkspacePolicy(workspaceId) {
@@ -93,14 +50,14 @@ async function seedWorkspacePolicy(workspaceId) {
   const now = nowIso();
   await run(
     `INSERT INTO workspace_policies (workspace_id, require_ai_eval, ai_missing_policy, created_at, updated_at)
-     VALUES ($1, 1, $2, $3::timestamptz, $4::timestamptz)`,
+     VALUES ($1, 1, $2, $3::timestamptz, $4::timestamptz)
+     ON CONFLICT (workspace_id) DO NOTHING`,
     [workspaceId, "block_uncertified", now, now]
   );
 }
 
 async function getThresholdMap(workspaceId) {
   await ensureWorkspaceSeeded(workspaceId);
-  await ensureMissingThresholdRows(workspaceId);
   const [rows, defRows] = await Promise.all([
     queryAll(
       "SELECT signal_id, min_value, max_value, required_for_certification FROM thresholds WHERE workspace_id = $1",
@@ -111,6 +68,60 @@ async function getThresholdMap(workspaceId) {
       [workspaceId]
     ).catch(() => [])
   ]);
+
+  // Seed any missing default threshold rows for adopted definitions only when needed
+  // (avoids redundant table scans and empty transactions on the hot path).
+  if (defRows.length > 0) {
+    const defSet = new Set(defRows.map((d) => d.signal_id));
+    const existing = new Map(rows.map((r) => [r.signal_id, r]));
+    const defaults = sharedPkg.getDefaultThresholdSeedRows();
+    const toInsert = [];
+    const toUpdate = [];
+    for (const [signalId, min, max] of defaults) {
+      if (!defSet.has(signalId)) continue;
+      const cur = existing.get(signalId);
+      const required = isDefaultRequiredSignal(signalId) ? 1 : 0;
+      if (!cur) {
+        toInsert.push([workspaceId, signalId, min, max, required]);
+      } else if (cur.min_value == null && cur.max_value == null && (min != null || max != null)) {
+        toUpdate.push([min, max, workspaceId, signalId, cur]);
+      }
+    }
+    if (toInsert.length > 0 || toUpdate.length > 0) {
+      await transaction(async (tx) => {
+        if (toInsert.length > 0) {
+          const placeholders = [];
+          const params = [];
+          let p = 1;
+          for (const item of toInsert) {
+            placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4})`);
+            params.push(...item);
+            p += 5;
+          }
+          await tx.run(
+            `INSERT INTO thresholds (workspace_id, signal_id, min_value, max_value, required_for_certification)
+             VALUES ${placeholders.join(", ")}
+             ON CONFLICT (workspace_id, signal_id) DO NOTHING`,
+            params
+          );
+        }
+        for (const [min, max, wsId, signalId] of toUpdate) {
+          await tx.run(
+            "UPDATE thresholds SET min_value = $1, max_value = $2 WHERE workspace_id = $3 AND signal_id = $4",
+            [min, max, wsId, signalId]
+          );
+        }
+      });
+      for (const [, signalId, min, max, required] of toInsert) {
+        rows.push({ signal_id: signalId, min_value: min, max_value: max, required_for_certification: required });
+      }
+      for (const [min, max, , , cur] of toUpdate) {
+        cur.min_value = min;
+        cur.max_value = max;
+      }
+    }
+  }
+
   const directionBySignal = Object.fromEntries(
     (defRows || []).map((r) => [r.signal_id, r.direction || "min"])
   );

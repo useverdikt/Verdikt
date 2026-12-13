@@ -162,34 +162,51 @@ async function ensureGlobalCatalogSeeded() {
   if (globalCatalogSeeded.done) return;
   const libCount = await queryOne("SELECT COUNT(*) AS c FROM signal_library");
   if (Number(libCount?.c || 0) === 0) {
-    const insertLib =
-      "INSERT INTO signal_library (signal_id, display_name, description, direction, unit, suggested_threshold_json, source_hints_json, category, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)";
-    for (const row of buildLibrarySeedRows()) {
-      await run(insertLib, [
-        row.signal_id,
-        row.display_name,
-        row.description,
-        row.direction,
-        row.unit,
-        row.suggested_threshold_json,
-        row.source_hints_json,
-        row.category,
-        row.created_at
-      ]);
+    const libRows = buildLibrarySeedRows();
+    if (libRows.length > 0) {
+      const placeholders = [];
+      const params = [];
+      let p = 1;
+      for (const row of libRows) {
+        placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4}, $${p + 5}, $${p + 6}, $${p + 7}, $${p + 8})`);
+        params.push(
+          row.signal_id,
+          row.display_name,
+          row.description,
+          row.direction,
+          row.unit,
+          row.suggested_threshold_json,
+          row.source_hints_json,
+          row.category,
+          row.created_at
+        );
+        p += 9;
+      }
+      await run(
+        `INSERT INTO signal_library (signal_id, display_name, description, direction, unit, suggested_threshold_json, source_hints_json, category, created_at)
+         VALUES ${placeholders.join(", ")}
+         ON CONFLICT (signal_id) DO NOTHING`,
+        params
+      );
     }
   }
 
-  const insertConn =
-    "INSERT INTO connector_signal_map (source_id, signal_id, display_name, direction, ingest_mode) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (source_id, signal_id) DO NOTHING";
-  for (const row of buildConnectorSeedRows()) {
-    if (row.signal_id === "*") continue;
-    await run(insertConn, [
-      row.source_id,
-      row.signal_id,
-      row.display_name,
-      row.direction,
-      row.ingest_mode
-    ]);
+  const connRows = buildConnectorSeedRows().filter((row) => row.signal_id !== "*");
+  if (connRows.length > 0) {
+    const placeholders = [];
+    const params = [];
+    let p = 1;
+    for (const row of connRows) {
+      placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4})`);
+      params.push(row.source_id, row.signal_id, row.display_name, row.direction, row.ingest_mode);
+      p += 5;
+    }
+    await run(
+      `INSERT INTO connector_signal_map (source_id, signal_id, display_name, direction, ingest_mode)
+       VALUES ${placeholders.join(", ")}
+       ON CONFLICT (source_id, signal_id) DO NOTHING`,
+      params
+    );
   }
 
   globalCatalogSeeded.done = true;
@@ -265,11 +282,18 @@ async function listConnectorSignals() {
 }
 
 async function listWorkspaceDefinitions(workspaceId) {
-  await ensureWorkspaceSignalDefinitions(workspaceId);
-  const rows = await queryAll(
+  await ensureGlobalCatalogSeeded();
+  let rows = await queryAll(
     "SELECT * FROM workspace_signal_definitions WHERE workspace_id = $1 AND detached_at IS NULL ORDER BY signal_id",
     [workspaceId]
   );
+  if (rows.length === 0) {
+    await backfillDefinitionsFromThresholds(workspaceId);
+    rows = await queryAll(
+      "SELECT * FROM workspace_signal_definitions WHERE workspace_id = $1 AND detached_at IS NULL ORDER BY signal_id",
+      [workspaceId]
+    );
+  }
   return rows.map(mapDefinitionRow);
 }
 
@@ -470,12 +494,6 @@ async function ensureWorkspaceSignalDefinitions(workspaceId) {
   if (Number(countRow?.c || 0) > 0) return;
 
   await backfillDefinitionsFromThresholds(workspaceId);
-
-  const afterBackfill = await queryOne(
-    "SELECT COUNT(*) AS c FROM workspace_signal_definitions WHERE workspace_id = $1 AND detached_at IS NULL",
-    [workspaceId]
-  );
-  if (Number(afterBackfill?.c || 0) > 0) return;
 }
 
 async function getWorkspaceSignalCatalog(workspaceId) {

@@ -99,5 +99,6 @@ async function revokeReleaseCertification(release, { actorName, actorRole, justi
 
 module.exports = {
   validateRevokeJustification,
+  revokeRejection,
   revokeReleaseCertification
 };
