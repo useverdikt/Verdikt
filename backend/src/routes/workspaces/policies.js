@@ -6,6 +6,7 @@ const { parseRequestBody } = require("../../lib/requestValidation");
 const { toFiniteNumberOrNull } = require("../../lib/numberParse");
 const { validateWorkspaceSlug } = require("../../lib/workspaceSlug");
 const { validateSlackWebhookUrl } = require("../../lib/outboundUrl");
+const { normalizeEvidenceIndependenceMode } = require("../../lib/provenance");
 const {
   policyBodySchema
 } = require("../../schemas/governanceRequestSchemas");
@@ -47,6 +48,7 @@ app.get("/api/workspaces/:workspaceId/policies", authMiddleware, requireWorkspac
         show_override_justification: policy.show_override_justification !== false && policy.show_override_justification !== 0,
         slack_webhook_url: policy.slack_webhook_url || null,
         calibration_mode: policy.calibration_mode === "auto_apply" ? "auto_apply" : "suggest_only",
+        evidence_independence_mode: normalizeEvidenceIndependenceMode(policy.evidence_independence_mode),
         public_slug: policy.public_slug || null,
         public_display_name: policy.public_display_name || null
       }
@@ -70,6 +72,7 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
       show_override_justification,
       slack_webhook_url,
       calibration_mode,
+      evidence_independence_mode,
       public_slug,
       public_display_name
     } = parsedBody.data;
@@ -117,6 +120,10 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
         : current.calibration_mode === "auto_apply"
           ? "auto_apply"
           : "suggest_only";
+    const nextEvidenceIndependenceMode =
+      evidence_independence_mode !== undefined
+        ? normalizeEvidenceIndependenceMode(evidence_independence_mode)
+        : normalizeEvidenceIndependenceMode(current.evidence_independence_mode);
 
     let nextPublicSlug = current.public_slug || null;
     if (public_slug !== undefined) {
@@ -146,8 +153,9 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
       `UPDATE workspace_policies SET require_ai_eval = $1, ai_missing_policy = $2, gate_mode = $3,
        escalation_notify_email = $4, escalation_sla_hours = $5,
        public_cert_records = $6, show_signal_detail = $7, show_override_justification = $8,
-       slack_webhook_url = $9, calibration_mode = $10, public_slug = $11, public_display_name = $12,
-       updated_at = $13 WHERE workspace_id = $14`,
+       slack_webhook_url = $9, calibration_mode = $10, evidence_independence_mode = $11,
+       public_slug = $12, public_display_name = $13,
+       updated_at = $14 WHERE workspace_id = $15`,
       [
         nextRequireAi,
         nextMissingPolicy,
@@ -159,6 +167,7 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
         nextShowOverrideJust,
         nextSlackUrl,
         nextCalibrationMode,
+        nextEvidenceIndependenceMode,
         nextPublicSlug,
         nextDisplayName,
         nowIso(),
@@ -181,6 +190,7 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
         show_override_justification: nextShowOverrideJust,
         slack_webhook_url: nextSlackUrl ? "set" : null,
         calibration_mode: nextCalibrationMode,
+        evidence_independence_mode: nextEvidenceIndependenceMode,
         public_slug: nextPublicSlug
       }
     });
@@ -197,6 +207,7 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
         show_override_justification: nextShowOverrideJust,
         slack_webhook_url: nextSlackUrl,
         calibration_mode: nextCalibrationMode,
+        evidence_independence_mode: nextEvidenceIndependenceMode,
         public_slug: nextPublicSlug,
         public_display_name: nextDisplayName
       }

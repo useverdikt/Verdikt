@@ -503,7 +503,8 @@ function computeGateAction({
   blockedByRemediationDebt = false,
   snapshotMissing = false,
   strictBlocked = false,
-  prodLocked = false
+  prodLocked = false,
+  blockedByEvidenceIndependence = false
 }) {
   if (status === "CERTIFICATION_REVOKED") {
     return "revoked";
@@ -528,7 +529,7 @@ function computeGateAction({
     return "recover_certification";
   }
   // Ingest is locked for these, so self_heal could never succeed.
-  if (strictBlocked) {
+  if (strictBlocked || blockedByEvidenceIndependence) {
     return "recover_certification";
   }
   if (prodLocked) {

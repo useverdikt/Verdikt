@@ -21,13 +21,15 @@ function bypassReasonAtMerge(status, policyView) {
   if (!policyView || policyView.status !== status || policyView.gateAllowed) return null;
   if (policyView.blockedByRemediationDebt) return "remediation_debt";
   if (policyView.strictBlocked) return "strict_mode";
+  if (policyView.blockedByEvidenceIndependence) return "evidence_independence";
   return null;
 }
 
 const BYPASS_MESSAGES = {
   not_cert_like: "Code merged to main while governance status was not cert-like.",
   remediation_debt: "Code merged to main while remediation debt blocked this override.",
-  strict_mode: "Code merged to main while strict gate mode blocked this override."
+  strict_mode: "Code merged to main while strict gate mode blocked this override.",
+  evidence_independence: "Code merged to main while evidence independence policy blocked self-reported or non-external signals."
 };
 
 /**

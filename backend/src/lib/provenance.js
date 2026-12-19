@@ -392,9 +392,92 @@ function sanitizeProvenanceForPublic(provenance) {
   };
 }
 
+const EVIDENCE_INDEPENDENCE_MODES = Object.freeze([
+  "off",
+  "require_independent_verifier",
+  "require_external_source"
+]);
+
+function normalizeEvidenceIndependenceMode(value) {
+  const s = String(value || "").trim().toLowerCase();
+  return EVIDENCE_INDEPENDENCE_MODES.includes(s) ? s : "off";
+}
+
+/**
+ * Evaluate workspace evidence-independence policy against a release's provenance summary.
+ * Pure, deterministic, side-effect free.
+ *
+ * - "off": never blocks (default, backwards compatible).
+ * - "require_independent_verifier": blocks when any signal is self-reported or simulator-generated.
+ * - "require_external_source": blocks when any signal is not from integration_pull or signed_webhook.
+ */
+function evaluateEvidenceIndependencePolicy(mode, provenance) {
+  const normalizedMode = normalizeEvidenceIndependenceMode(mode);
+  if (normalizedMode === "off") {
+    return {
+      ok: true,
+      mode: normalizedMode,
+      blocked: false,
+      code: null,
+      reason: null,
+      violating_signal_ids: []
+    };
+  }
+
+  const verifiers = provenance?.verifiers && typeof provenance.verifiers === "object" ? provenance.verifiers : {};
+  const summary = provenance?.summary || {};
+  const violating = [];
+
+  if (normalizedMode === "require_independent_verifier") {
+    for (const [signalId, v] of Object.entries(verifiers)) {
+      if (v?.self_reported || v?.verifier_type === "simulator") {
+        violating.push(signalId);
+      }
+    }
+    const blocked =
+      violating.length > 0 ||
+      Number(summary.self_reported_signals || 0) > 0 ||
+      Number(summary.simulator_signals || 0) > 0;
+    return {
+      ok: !blocked,
+      mode: normalizedMode,
+      blocked,
+      code: blocked ? "self_reported_evidence_blocked" : null,
+      reason: blocked
+        ? "Workspace policy requires independent verification; self-reported or simulator signals cannot satisfy the merge gate."
+        : null,
+      violating_signal_ids: violating.sort()
+    };
+  }
+
+  // normalizedMode === "require_external_source"
+  for (const [signalId, v] of Object.entries(verifiers)) {
+    const vtype = v?.verifier_type || "unknown";
+    if (vtype !== "integration_pull" && vtype !== "signed_webhook") {
+      violating.push(signalId);
+    }
+  }
+  const total = Number(summary.total_signals || 0);
+  const verifiedExternal = Number(summary.verified_external_signals || 0);
+  const blocked = violating.length > 0 || (total > 0 && verifiedExternal < total);
+  return {
+    ok: !blocked,
+    mode: normalizedMode,
+    blocked,
+    code: blocked ? "external_verifier_required" : null,
+    reason: blocked
+      ? "Workspace policy requires verified external signal sources (integration pull or HMAC-signed CI/eval webhook)."
+      : null,
+    violating_signal_ids: violating.sort()
+  };
+}
+
 module.exports = {
   AUTHOR_TYPES,
   VERIFIER_TYPES,
+  EVIDENCE_INDEPENDENCE_MODES,
+  normalizeEvidenceIndependenceMode,
+  evaluateEvidenceIndependencePolicy,
   normalizeAuthorProvenance,
   deriveAuthorProvenanceFromAuth,
   deriveAuthorProvenanceFromGithubPr,

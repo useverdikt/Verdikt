@@ -10,6 +10,7 @@ export default function GovernancePanel({ section, wsId, toast }) {
   const [webhookSaving, setWebhookSaving] = useState(false);
 
   const [gateMode, setGateMode] = useState("default");
+  const [evidenceIndependenceMode, setEvidenceIndependenceMode] = useState("off");
   const [escalationEmail, setEscalationEmail] = useState("");
   const [escalationSlaHours, setEscalationSlaHours] = useState(24);
   const [policySaving, setPolicySaving] = useState(false);
@@ -27,6 +28,12 @@ export default function GovernancePanel({ section, wsId, toast }) {
         const p = data?.policies;
         if (!p) return;
         setGateMode(p.gate_mode === "strict" ? "strict" : "default");
+        setEvidenceIndependenceMode(
+          p.evidence_independence_mode === "require_independent_verifier" ||
+            p.evidence_independence_mode === "require_external_source"
+            ? p.evidence_independence_mode
+            : "off"
+        );
         setEscalationEmail(p.escalation_notify_email || "");
         setEscalationSlaHours(Number(p.escalation_sla_hours) || 24);
       })
@@ -93,6 +100,7 @@ export default function GovernancePanel({ section, wsId, toast }) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             gate_mode: gateMode,
+            evidence_independence_mode: evidenceIndependenceMode,
             escalation_notify_email: escalationEmail.trim() || null,
             escalation_sla_hours: Number(escalationSlaHours) || 24
           })
@@ -239,6 +247,26 @@ export default function GovernancePanel({ section, wsId, toast }) {
               <option value="strict">Strict — certified only (no override)</option>
             </select>
             <div className="field-hint">Agents can still pass <code>?mode=strict</code> per call; this is the workspace default.</div>
+          </div>
+          <div className="field" style={{ maxWidth: 480, marginTop: 12 }}>
+            <label className="field-label">Evidence independence policy</label>
+            <select
+              className="inp"
+              value={evidenceIndependenceMode}
+              onChange={(e) => setEvidenceIndependenceMode(e.target.value)}
+              style={{ marginTop: 6 }}
+            >
+              <option value="off">Off — allow self-reported signals (default)</option>
+              <option value="require_independent_verifier">
+                Require independent verifier — block self-reported &amp; simulator signals
+              </option>
+              <option value="require_external_source">
+                Require external source — integration pulls &amp; signed webhooks only
+              </option>
+            </select>
+            <div className="field-hint">
+              Controls whether an agent can satisfy the merge gate with signals from its own session or key, or must use independent external verification.
+            </div>
           </div>
           <div className="field" style={{ maxWidth: 480, marginTop: 12 }}>
             <label className="field-label">Escalation notify email</label>

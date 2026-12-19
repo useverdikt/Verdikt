@@ -39,13 +39,13 @@ const CANONICAL_GATE_ACTIONS = new Set([
   "revoked"
 ]);
 
-describe("Formal Proof 1: Exhaustive Gate Allowance & Gate Action State Space (3,840 states)", () => {
+describe("Formal Proof 1: Exhaustive Gate Allowance & Gate Action State Space (7,680 states)", () => {
   const modes = ["default", "strict"];
   const bools = [false, true];
   const ages = [0, COLLECTION_GRACE_MS - 1, COLLECTION_GRACE_MS];
   const envs = ["pre-prod", "prod"];
 
-  it("proves Theorems G1–G7 across 100% of the 3,840 discrete gate configurations", () => {
+  it("proves Theorems G1–G8 across 100% of the 7,680 discrete gate configurations", () => {
     let checked = 0;
 
     for (const status of BACKEND_RELEASE_STATUSES) {
@@ -54,90 +54,105 @@ describe("Formal Proof 1: Exhaustive Gate Allowance & Gate Action State Space (3
           for (const incidentCorroborated of bools) {
             for (const remediationDebtActive of bools) {
               for (const snapshotMissing of bools) {
-                const { gateAllowed, strictBlocked, blockedByRemediationDebt } = computeGateAllowance({
-                  status,
-                  mode,
-                  isEmergencyRelease,
-                  incidentCorroborated,
-                  remediationDebtActive,
-                  snapshotMissing
-                });
+                for (const evidenceIndependenceBlocked of bools) {
+                  const {
+                    gateAllowed,
+                    strictBlocked,
+                    blockedByRemediationDebt,
+                    blockedByEvidenceIndependence
+                  } = computeGateAllowance({
+                    status,
+                    mode,
+                    isEmergencyRelease,
+                    incidentCorroborated,
+                    remediationDebtActive,
+                    snapshotMissing,
+                    evidenceIndependenceBlocked
+                  });
 
-                for (const hasBlocking of bools) {
-                  for (const hasMissing of bools) {
-                    for (const collectionAgeMs of ages) {
-                      for (const environment of envs) {
-                        const release = {
-                          status,
-                          environment,
-                          verdict_issued_at: status === "COLLECTING" ? null : "2026-01-01T00:00:00.000Z"
-                        };
-                        const prodLocked = status === "UNCERTIFIED" && isProdEnvironment(environment);
-                        const action = computeGateAction({
-                          status,
-                          gateAllowed,
-                          blockingSignals: hasBlocking ? ["accuracy"] : [],
-                          missingRequiredSignals: hasMissing ? ["safety"] : [],
-                          collectionAgeMs,
-                          blockedByRemediationDebt,
-                          snapshotMissing,
-                          strictBlocked,
-                          prodLocked
-                        });
-                        checked += 1;
+                  for (const hasBlocking of bools) {
+                    for (const hasMissing of bools) {
+                      for (const collectionAgeMs of ages) {
+                        for (const environment of envs) {
+                          const release = {
+                            status,
+                            environment,
+                            verdict_issued_at: status === "COLLECTING" ? null : "2026-01-01T00:00:00.000Z"
+                          };
+                          const prodLocked = status === "UNCERTIFIED" && isProdEnvironment(environment);
+                          const action = computeGateAction({
+                            status,
+                            gateAllowed,
+                            blockingSignals: hasBlocking ? ["accuracy"] : [],
+                            missingRequiredSignals: hasMissing ? ["safety"] : [],
+                            collectionAgeMs,
+                            blockedByRemediationDebt,
+                            snapshotMissing,
+                            strictBlocked,
+                            prodLocked,
+                            blockedByEvidenceIndependence
+                          });
+                          checked += 1;
 
-                        const ctx = JSON.stringify({
-                          status, mode, isEmergencyRelease, incidentCorroborated,
-                          remediationDebtActive, snapshotMissing, hasBlocking, hasMissing,
-                          collectionAgeMs, environment, gateAllowed, action
-                        });
+                          const ctx = JSON.stringify({
+                            status, mode, isEmergencyRelease, incidentCorroborated,
+                            remediationDebtActive, snapshotMissing, evidenceIndependenceBlocked,
+                            hasBlocking, hasMissing, collectionAgeMs, environment, gateAllowed, action
+                          });
 
-                        // Theorem G7 (Action Totality): action is always a canonical verb.
-                        assert.ok(CANONICAL_GATE_ACTIONS.has(action), `G7 violated: ${ctx}`);
+                          // Theorem G7 (Action Totality): action is always a canonical verb.
+                          assert.ok(CANONICAL_GATE_ACTIONS.has(action), `G7 violated: ${ctx}`);
 
-                        // Theorem G1 (Merge Equivalence): action === "merge" ⇔ gateAllowed.
-                        assert.equal(action === "merge", gateAllowed, `G1 violated: ${ctx}`);
+                          // Theorem G1 (Merge Equivalence): action === "merge" ⇔ gateAllowed.
+                          assert.equal(action === "merge", gateAllowed, `G1 violated: ${ctx}`);
 
-                        // Theorem G2 (Revoked Dominance): CERTIFICATION_REVOKED always yields revoked & !gateAllowed.
-                        if (status === "CERTIFICATION_REVOKED") {
-                          assert.equal(gateAllowed, false, `G2(a) violated: ${ctx}`);
-                          assert.equal(action, "revoked", `G2(b) violated: ${ctx}`);
-                        }
-
-                        // Theorem G3 (No Impossible Self-Heal): self_heal is NEVER returned when ingest is locked.
-                        if (action === "self_heal") {
-                          assert.equal(
-                            releaseVerdictLockedAgainstIngest(release),
-                            false,
-                            `G3 violated (self_heal on locked release): ${ctx}`
-                          );
-                        }
-
-                        // Theorem G4 (Collecting Priority over Debt): COLLECTING stays collecting/self_heal.
-                        if (status === "COLLECTING") {
-                          assert.equal(gateAllowed, false, `G4(a) violated: ${ctx}`);
-                          assert.ok(
-                            action === "collecting" || action === "self_heal",
-                            `G4(b) violated: ${ctx}`
-                          );
-                        }
-
-                        // Theorem G5 (Frozen Snapshot Required): cert-like without snapshot never merges.
-                        if (snapshotMissing) {
-                          assert.equal(gateAllowed, false, `G5(a) violated: ${ctx}`);
-                          if (isCertLikeStatus(status)) {
-                            assert.equal(action, "recover_certification", `G5(b) violated: ${ctx}`);
+                          // Theorem G2 (Revoked Dominance): CERTIFICATION_REVOKED always yields revoked & !gateAllowed.
+                          if (status === "CERTIFICATION_REVOKED") {
+                            assert.equal(gateAllowed, false, `G2(a) violated: ${ctx}`);
+                            assert.equal(action, "revoked", `G2(b) violated: ${ctx}`);
                           }
-                        }
 
-                        // Theorem G6 (Strict Mode Safety): strict blocks uncorroborated override and never self-heals.
-                        if (
-                          mode === "strict" &&
-                          status === "CERTIFIED_WITH_OVERRIDE" &&
-                          !(isEmergencyRelease && incidentCorroborated)
-                        ) {
-                          assert.equal(gateAllowed, false, `G6(a) violated: ${ctx}`);
-                          assert.notEqual(action, "self_heal", `G6(b) violated: ${ctx}`);
+                          // Theorem G3 (No Impossible Self-Heal): self_heal is NEVER returned when ingest is locked.
+                          if (action === "self_heal") {
+                            assert.equal(
+                              releaseVerdictLockedAgainstIngest(release),
+                              false,
+                              `G3 violated (self_heal on locked release): ${ctx}`
+                            );
+                          }
+
+                          // Theorem G4 (Collecting Priority over Debt): COLLECTING stays collecting/self_heal.
+                          if (status === "COLLECTING") {
+                            assert.equal(gateAllowed, false, `G4(a) violated: ${ctx}`);
+                            assert.ok(
+                              action === "collecting" || action === "self_heal",
+                              `G4(b) violated: ${ctx}`
+                            );
+                          }
+
+                          // Theorem G5 (Frozen Snapshot Required): cert-like without snapshot never merges.
+                          if (snapshotMissing) {
+                            assert.equal(gateAllowed, false, `G5(a) violated: ${ctx}`);
+                            if (isCertLikeStatus(status)) {
+                              assert.equal(action, "recover_certification", `G5(b) violated: ${ctx}`);
+                            }
+                          }
+
+                          // Theorem G6 (Strict Mode Safety): strict blocks uncorroborated override and never self-heals.
+                          if (
+                            mode === "strict" &&
+                            status === "CERTIFIED_WITH_OVERRIDE" &&
+                            !(isEmergencyRelease && incidentCorroborated)
+                          ) {
+                            assert.equal(gateAllowed, false, `G6(a) violated: ${ctx}`);
+                            assert.notEqual(action, "self_heal", `G6(b) violated: ${ctx}`);
+                          }
+
+                          // Theorem G8 (Evidence Independence Enforcement): CERTIFIED violating independence never merges or self-heals.
+                          if (status === "CERTIFIED" && evidenceIndependenceBlocked) {
+                            assert.equal(gateAllowed, false, `G8(a) violated: ${ctx}`);
+                            assert.equal(action, "recover_certification", `G8(b) violated: ${ctx}`);
+                          }
                         }
                       }
                     }
@@ -150,7 +165,7 @@ describe("Formal Proof 1: Exhaustive Gate Allowance & Gate Action State Space (3
       }
     }
 
-    assert.equal(checked, 5 * 2 * 2 * 2 * 2 * 2 * 2 * 2 * 3 * 2);
+    assert.equal(checked, 5 * 2 * 2 * 2 * 2 * 2 * 2 * 2 * 2 * 3 * 2);
   });
 });
 

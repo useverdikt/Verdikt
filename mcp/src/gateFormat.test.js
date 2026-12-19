@@ -81,6 +81,16 @@ test("recover_certification action: strict_mode blocker points at a clean certif
   assert.equal(out.agent_guidance.next_step_legacy.toLowerCase().includes("remediation debt"), false);
 });
 
+test("recover_certification action: evidence_independence blocker points at independent verification, not debt", () => {
+  const out = formatGateForAgent({
+    action: "recover_certification",
+    blockers: [{ type: "evidence_independence", code: "self_reported_evidence_blocked" }],
+    gate: { exit_code: 1 }
+  });
+  assert.ok(out.agent_guidance.next_step_legacy.toLowerCase().includes("independence"));
+  assert.equal(out.agent_guidance.next_step_legacy.toLowerCase().includes("remediation debt"), false);
+});
+
 test("escalate action: prod_locked blocker explains signals cannot change the verdict", () => {
   const out = formatGateForAgent({
     action: "escalate",
