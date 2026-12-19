@@ -205,6 +205,7 @@ async function buildReleaseBrief(release, { mode, auth } = {}) {
     certification: gate.certification,
     calibration: gate.calibration,
     provenance: gate.provenance || null,
+    risk_profile: gate.risk_profile || null,
     hub_links: buildHubLinks({ workspaceId: gate.workspace_id, releaseId: gate.release_id }),
     agent_note: buildAgentNote(gate),
     gate: {

@@ -37,6 +37,7 @@ export function mapBackendDetailToUi(detail) {
     evidenceQuality: release.evidence_quality ?? null,
     evidence_summary: release.evidence_summary ?? null,
     authorProvenance: release.author_provenance ?? null,
+    riskProfile: release.risk_profile ?? null,
     provenance: detail.provenance ?? null,
     sources: sourceLanes
   };

@@ -17,6 +17,7 @@ const {
   parseSignalProvenance,
   summarizeReleaseProvenance
 } = require("../lib/provenance");
+const { parseReleaseRiskProfile } = require("../lib/riskAdaptiveSignals");
 
 async function loadLastSignalEvaluation(releaseId) {
   const lastEvalRow = await queryOne(
@@ -104,6 +105,7 @@ async function buildReleaseSummary(release) {
       ...release,
       ai_context: JSON.parse(release.ai_context_json || "{}"),
       author_provenance: authorProvenance,
+      risk_profile: parseReleaseRiskProfile(release),
       evidence_quality: release.evidence_quality ?? null,
       evidence_summary: release.evidence_summary_json ? JSON.parse(release.evidence_summary_json) : null
     },
@@ -174,6 +176,7 @@ async function buildReleaseDetail(release) {
       ...releaseOut,
       ai_context: JSON.parse(releaseOut.ai_context_json || "{}"),
       author_provenance: authorProvenance,
+      risk_profile: parseReleaseRiskProfile(releaseOut),
       evidence_quality,
       evidence_summary
     },

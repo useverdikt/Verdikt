@@ -8,6 +8,11 @@ const { validateWorkspaceSlug } = require("../../lib/workspaceSlug");
 const { validateSlackWebhookUrl } = require("../../lib/outboundUrl");
 const { normalizeEvidenceIndependenceMode } = require("../../lib/provenance");
 const {
+  normalizeRiskAdaptiveMode,
+  normalizeCustomRiskRules,
+  parseWorkspaceRiskRules
+} = require("../../lib/riskAdaptiveSignals");
+const {
   policyBodySchema
 } = require("../../schemas/governanceRequestSchemas");
 const { getWorkspaceRemediationDebt } = require("../../services/remediationDebt");
@@ -49,6 +54,8 @@ app.get("/api/workspaces/:workspaceId/policies", authMiddleware, requireWorkspac
         slack_webhook_url: policy.slack_webhook_url || null,
         calibration_mode: policy.calibration_mode === "auto_apply" ? "auto_apply" : "suggest_only",
         evidence_independence_mode: normalizeEvidenceIndependenceMode(policy.evidence_independence_mode),
+        risk_adaptive_signals_mode: normalizeRiskAdaptiveMode(policy.risk_adaptive_signals_mode),
+        risk_rules: parseWorkspaceRiskRules(policy),
         public_slug: policy.public_slug || null,
         public_display_name: policy.public_display_name || null
       }
@@ -73,6 +80,8 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
       slack_webhook_url,
       calibration_mode,
       evidence_independence_mode,
+      risk_adaptive_signals_mode,
+      risk_rules,
       public_slug,
       public_display_name
     } = parsedBody.data;
@@ -124,6 +133,15 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
       evidence_independence_mode !== undefined
         ? normalizeEvidenceIndependenceMode(evidence_independence_mode)
         : normalizeEvidenceIndependenceMode(current.evidence_independence_mode);
+    const nextRiskAdaptiveMode =
+      risk_adaptive_signals_mode !== undefined
+        ? normalizeRiskAdaptiveMode(risk_adaptive_signals_mode)
+        : normalizeRiskAdaptiveMode(current.risk_adaptive_signals_mode);
+    const nextRiskRules =
+      risk_rules !== undefined
+        ? normalizeCustomRiskRules(risk_rules)
+        : parseWorkspaceRiskRules(current);
+    const nextRiskRulesJson = nextRiskRules.length ? JSON.stringify(nextRiskRules) : null;
 
     let nextPublicSlug = current.public_slug || null;
     if (public_slug !== undefined) {
@@ -154,8 +172,9 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
        escalation_notify_email = $4, escalation_sla_hours = $5,
        public_cert_records = $6, show_signal_detail = $7, show_override_justification = $8,
        slack_webhook_url = $9, calibration_mode = $10, evidence_independence_mode = $11,
-       public_slug = $12, public_display_name = $13,
-       updated_at = $14 WHERE workspace_id = $15`,
+       risk_adaptive_signals_mode = $12, risk_rules_json = $13,
+       public_slug = $14, public_display_name = $15,
+       updated_at = $16 WHERE workspace_id = $17`,
       [
         nextRequireAi,
         nextMissingPolicy,
@@ -168,6 +187,8 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
         nextSlackUrl,
         nextCalibrationMode,
         nextEvidenceIndependenceMode,
+        nextRiskAdaptiveMode,
+        nextRiskRulesJson,
         nextPublicSlug,
         nextDisplayName,
         nowIso(),
@@ -191,6 +212,8 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
         slack_webhook_url: nextSlackUrl ? "set" : null,
         calibration_mode: nextCalibrationMode,
         evidence_independence_mode: nextEvidenceIndependenceMode,
+        risk_adaptive_signals_mode: nextRiskAdaptiveMode,
+        risk_rules_count: nextRiskRules.length,
         public_slug: nextPublicSlug
       }
     });
@@ -208,6 +231,8 @@ app.post("/api/workspaces/:workspaceId/policies", authMiddleware, requireHumanSe
         slack_webhook_url: nextSlackUrl,
         calibration_mode: nextCalibrationMode,
         evidence_independence_mode: nextEvidenceIndependenceMode,
+        risk_adaptive_signals_mode: nextRiskAdaptiveMode,
+        risk_rules: nextRiskRules,
         public_slug: nextPublicSlug,
         public_display_name: nextDisplayName
       }

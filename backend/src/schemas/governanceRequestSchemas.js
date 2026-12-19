@@ -50,6 +50,21 @@ const policyBodySchema = z
     evidence_independence_mode: z
       .enum(["off", "require_independent_verifier", "require_external_source"])
       .optional(),
+    risk_adaptive_signals_mode: z.enum(["off", "advisory", "enforce"]).optional(),
+    risk_rules: z
+      .array(
+        z.object({
+          id: z.string().min(1).max(64).optional(),
+          name: z.string().min(1).max(64).optional(),
+          domain: z.string().min(1).max(64).optional(),
+          risk_level: z.enum(["low", "medium", "high"]).optional(),
+          path_patterns: z.array(z.string().min(1).max(300)).min(1).max(30),
+          signal_ids: z.array(z.string().min(1).max(80)).min(1).max(20),
+          labels: z.array(z.string().min(1).max(80)).max(20).optional()
+        })
+      )
+      .max(50)
+      .optional(),
     public_slug: z.union([z.string(), z.null()]).optional(),
     public_display_name: z.union([z.string(), z.null()]).optional()
   })

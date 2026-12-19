@@ -11,6 +11,12 @@ const {
   deriveAuthorProvenanceFromAuth,
   parseReleaseAuthorProvenance
 } = require("../../lib/provenance");
+const {
+  buildReleaseRiskProfile,
+  parseReleaseRiskProfile,
+  parseWorkspaceRiskRules
+} = require("../../lib/riskAdaptiveSignals");
+const { getWorkspacePolicy } = require("../../services/workspaceConfig");
 const { sendError,
   authMiddleware,
   requireNonViewer,
@@ -77,7 +83,9 @@ app.post("/api/workspaces/:workspaceId/releases", authMiddleware, requireWorkspa
       github_repo = null,
       github_branch = null,
       callback_url = null,
-      author_provenance = null
+      author_provenance = null,
+      changed_files = null,
+      labels = null
     } = req.body || {};
     if (!version) return sendError(res, req, 400, "version is required");
     if (typeof ai_context !== "object" || Array.isArray(ai_context)) {
@@ -85,6 +93,12 @@ app.post("/api/workspaces/:workspaceId/releases", authMiddleware, requireWorkspa
     }
     if (author_provenance != null && (typeof author_provenance !== "object" || Array.isArray(author_provenance))) {
       return sendError(res, req, 400, "author_provenance must be an object");
+    }
+    if (changed_files != null && !Array.isArray(changed_files)) {
+      return sendError(res, req, 400, "changed_files must be an array of file paths");
+    }
+    if (labels != null && !Array.isArray(labels)) {
+      return sendError(res, req, 400, "labels must be an array of strings");
     }
     if (!ALLOWED_RELEASE_TYPES.has(release_type)) {
       return sendError(
@@ -127,6 +141,13 @@ app.post("/api/workspaces/:workspaceId/releases", authMiddleware, requireWorkspa
         : req.auth.email || "release_owner";
 
     const derivedAuthorProvenance = deriveAuthorProvenanceFromAuth(req.auth, author_provenance);
+    const wsPolicy = await getWorkspacePolicy(req.params.workspaceId);
+    const riskProfile = buildReleaseRiskProfile({
+      changedFiles: changed_files || [],
+      labels: labels || [],
+      releaseType: release_type,
+      customRules: parseWorkspaceRiskRules(wsPolicy)
+    });
 
     const out = await openReleaseSession({
       workspaceId: req.params.workspaceId,
@@ -144,6 +165,7 @@ app.post("/api/workspaces/:workspaceId/releases", authMiddleware, requireWorkspa
       githubBranch: github_branch,
       callbackUrl: normalizedCallbackUrl,
       authorProvenance: derivedAuthorProvenance,
+      riskProfile,
       auditEventType: "RELEASE_CREATED",
       auditActorType: actorType,
       auditActorName: actorName
@@ -168,6 +190,7 @@ app.post("/api/workspaces/:workspaceId/releases", authMiddleware, requireWorkspa
       callback_url: release.callback_url || null,
       trigger_source: triggerSource,
       author_provenance: parseReleaseAuthorProvenance(release),
+      risk_profile: parseReleaseRiskProfile(release),
       reused: out.reused
     });
   } catch (e) {

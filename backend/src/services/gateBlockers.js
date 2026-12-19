@@ -15,7 +15,8 @@ function buildGateBlockers({
   remediationDebt = null,
   isEmergencyRelease = false,
   prodLocked = false,
-  evidenceIndependence = null
+  evidenceIndependence = null,
+  riskElevatedSignals = []
 }) {
   if (gateAllowed) {
     return {
@@ -63,12 +64,17 @@ function buildGateBlockers({
     });
   }
 
+  const riskElevatedSet = new Set(Array.isArray(riskElevatedSignals) ? riskElevatedSignals : []);
   for (const signalId of missingRequiredSignals || []) {
     if (!signalId) continue;
+    const isRiskElevated = riskElevatedSet.has(signalId);
     push({
       type: "missing_signal",
       signal_id: signalId,
-      message: `Required signal "${signalId}" has no value yet.`,
+      ...(isRiskElevated ? { risk_elevated: true } : {}),
+      message: isRiskElevated
+        ? `Required signal "${signalId}" (elevated by workspace risk-adaptive policy) has no value yet.`
+        : `Required signal "${signalId}" has no value yet.`,
       next_step: prodLocked
         ? "Signal ingest is closed for this production release; escalate or certify a new commit."
         : "Connect the integration for this signal in Settings → Signal sources, verify SHA tagging on the PR head commit, or POST the signal via API/MCP post_signals."

@@ -103,7 +103,7 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
       })
     ]);
 
-  const { thresholdMap, latest, snapshot, source: evidenceSource } = evidence;
+  const { thresholdMap, latest, snapshot, source: evidenceSource, riskProfileSummary } = evidence;
   // Live maps are still returned when a cert snapshot is missing so blockers /
   // remediation stay useful while merge is blocked with recover_certification.
   const snapshotMissing = isCertifiedSnapshotMissing(release, evidence);
@@ -221,7 +221,8 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
     remediationDebt,
     isEmergencyRelease,
     prodLocked: prodLocked && !blockedByRemediationDebt,
-    evidenceIndependence
+    evidenceIndependence,
+    riskElevatedSignals: riskProfileSummary?.elevated_signals || []
   });
 
   const remediation =
@@ -296,6 +297,7 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
     remediation_debt: remediationDebt,
     snapshot_pending: snapshotMissing,
     provenance: gateProvenanceSummary,
+    risk_profile: riskProfileSummary || null,
     gate: {
       allowed: gateAllowed,
       reason: gateReason,
