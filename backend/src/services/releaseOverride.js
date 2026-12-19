@@ -13,7 +13,7 @@ const {
 const { signCertificationRecord } = require("./certSigner");
 const { deliverVerdictWebhook } = require("./outboundWebhook");
 const { deliverReleaseCallback } = require("./releaseCallback");
-const { getThresholdMap } = require("./workspaceConfig");
+const { getThresholdMap, getWorkspacePolicy } = require("./workspaceConfig");
 const { getLatestSignalMap } = require("./verdictEngine");
 const certificationSnapshots = require("./certificationSnapshots");
 const { isProdEnvironment } = require("../lib/releaseStatus");
@@ -24,6 +24,7 @@ const {
   parseReleaseAuthorProvenance,
   summarizeReleaseProvenance
 } = require("../lib/provenance");
+const { resolveEffectiveThresholdMapForRelease } = require("../lib/riskAdaptiveSignals");
 
 const OVERRIDE_EFFECT_TYPES = Object.freeze(["outbound_webhook", "release_callback"]);
 
@@ -177,14 +178,20 @@ async function applyReleaseOverrideDbWrites(
     trace: overrideTrace
   }, tx);
 
-  const [thresholdMap, latest, provenanceSignalRows] = await Promise.all([
+  const [baseThresholdMap, policy, latest, provenanceSignalRows] = await Promise.all([
     getThresholdMap(release.workspace_id),
+    getWorkspacePolicy(release.workspace_id),
     getLatestSignalMap(release.id),
     tx.queryAll(
       "SELECT id, signal_id, value, source, provenance_json, created_at FROM signals WHERE release_id = $1 ORDER BY id ASC",
       [release.id]
     )
   ]);
+  const { effectiveThresholdMap: thresholdMap } = resolveEffectiveThresholdMapForRelease(
+    baseThresholdMap,
+    release,
+    policy
+  );
   const provenanceSnapshot = summarizeReleaseProvenance(
     parseReleaseAuthorProvenance(release),
     provenanceSignalRows

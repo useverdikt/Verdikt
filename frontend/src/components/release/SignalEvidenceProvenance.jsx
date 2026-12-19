@@ -106,13 +106,16 @@ export function SignalEvidenceBlock({ release, showFlag = true, compact = false 
   const author = release?.provenance?.author || release?.authorProvenance;
   const showProvenance =
     provSummary && provSummary.total_signals > 0 && provSummary.independence_status && provSummary.independence_status !== "unknown";
-  if (!line && !flag && !showProvenance) return null;
+  const riskProfile = release?.riskProfile;
+  const showRisk = Array.isArray(riskProfile?.matched_domains) && riskProfile.matched_domains.length > 0;
+  if (!line && !flag && !showProvenance && !showRisk) return null;
 
   const indMeta = showProvenance ? independenceStatusMeta(provSummary.independence_status) : null;
+  const riskColor = riskProfile?.risk_level === "high" ? "#ef4444" : "#f59e0b";
 
   return (
     <div style={{ marginBottom: compact ? 10 : 14 }}>
-      {(showFlag && flag) || showProvenance ? (
+      {(showFlag && flag) || showProvenance || showRisk ? (
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, marginBottom: line ? 8 : 0 }}>
           {showFlag && flag ? <EvidenceQualityFlag flag={flag} compact={compact} /> : null}
           {showProvenance && indMeta ? (
@@ -137,6 +140,27 @@ export function SignalEvidenceBlock({ release, showFlag = true, compact = false 
               {author?.author_type && author.author_type !== "unknown"
                 ? ` · ${formatAuthorProvenanceLabel(author)}`
                 : ""}
+            </span>
+          ) : null}
+          {showRisk ? (
+            <span
+              title={`Matched risk domains: ${riskProfile.matched_domains.join(", ")}${riskProfile.recommended_signals?.length ? ` · Recommended signals: ${riskProfile.recommended_signals.join(", ")}` : ""}`}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                fontFamily: C.mono,
+                fontSize: compact ? 9 : 10,
+                fontWeight: 700,
+                letterSpacing: "0.05em",
+                textTransform: "uppercase",
+                color: riskColor,
+                background: `${riskColor}14`,
+                border: `1px solid ${riskColor}35`,
+                borderRadius: 4,
+                padding: compact ? "1px 6px" : "2px 8px"
+              }}
+            >
+              {`${riskProfile.risk_level || "medium"} risk · ${riskProfile.matched_domains.join(", ")}`}
             </span>
           ) : null}
         </div>

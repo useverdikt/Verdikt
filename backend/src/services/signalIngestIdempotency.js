@@ -2,7 +2,8 @@
 
 const { queryOne } = require("../database");
 const { AI_SIGNAL_IDS } = require("../config");
-const { getThresholdMap } = require("./workspaceConfig");
+const { getThresholdMap, getWorkspacePolicy } = require("./workspaceConfig");
+const { resolveEffectiveThresholdMapForRelease } = require("../lib/riskAdaptiveSignals");
 const { getLatestSignalMap, getMissingRequiredSignals } = require("./verdictEngine");
 const { listReleaseDeltas } = require("./delta");
 const { getReleaseIntelligence } = require("./intelligenceBuilder");
@@ -45,13 +46,19 @@ async function loadLastIngestAuditDetails(releaseId) {
 /** Read-only ingest response for duplicate idempotency keys — no verdict recompute or audit writes. */
 async function buildIngestReadResponse(release, releaseId) {
   const fresh = (await queryOne("SELECT * FROM releases WHERE id = $1", [releaseId])) || release;
-  const [latest, thresholdMap, deltas, intelligenceRow, auditDetails] = await Promise.all([
+  const [latest, baseThresholdMap, policy, deltas, intelligenceRow, auditDetails] = await Promise.all([
     getLatestSignalMap(releaseId),
     getThresholdMap(fresh.workspace_id),
+    getWorkspacePolicy(fresh.workspace_id),
     listReleaseDeltas(releaseId),
     getReleaseIntelligence(releaseId),
     loadLastIngestAuditDetails(releaseId)
   ]);
+  const { effectiveThresholdMap: thresholdMap } = resolveEffectiveThresholdMapForRelease(
+    baseThresholdMap,
+    fresh,
+    policy
+  );
   const missingRequiredSignals = await getMissingRequiredSignals(
     fresh.workspace_id,
     releaseId,

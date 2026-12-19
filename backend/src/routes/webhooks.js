@@ -4,7 +4,7 @@ const { sendError } = require("../lib/apiError");
 
 const crypto = require("crypto");
 
-const { queryAll } = require("../database");
+const { queryAll, run } = require("../database");
 const config = require("../config");
 const { webhookRateLimit } = require("../middleware/rateLimit");
 const { verifyInboundWebhookSignature } = require("../services/inboundWebhookSecrets");
@@ -42,6 +42,12 @@ const {
   normalizeAuthorProvenance,
   buildSignalProvenance
 } = require("../lib/provenance");
+const {
+  buildReleaseRiskProfile,
+  parseReleaseRiskProfile,
+  parseWorkspaceRiskRules
+} = require("../lib/riskAdaptiveSignals");
+const { getWorkspacePolicy } = require("../services/workspaceConfig");
 
 const {
   AI_SIGNAL_DEFINITIONS,
@@ -103,6 +109,18 @@ async function openCertWindowFromGithubPr(req, res, payload, { sourceAction }) {
   const releaseRef = titledWithPr ? titledWithPr.slice(0, 180) : legacyReleaseRef;
   const releaseType = classifyGithubReleaseType(payload, "model_update");
   const triggerMode = sourceAction === "synchronize" ? "github_synchronize" : "github_label";
+  const wsPolicy = await getWorkspacePolicy(workspaceId);
+  const prChangedFiles = Array.isArray(payload?.changed_files)
+    ? payload.changed_files
+    : Array.isArray(payload?.pull_request?.files)
+      ? payload.pull_request.files
+      : [];
+  const prRiskProfile = buildReleaseRiskProfile({
+    changedFiles: prChangedFiles,
+    labels: payload?.pull_request?.labels || [],
+    releaseType,
+    customRules: parseWorkspaceRiskRules(wsPolicy)
+  });
   const out = await openReleaseSession({
     workspaceId,
     version: releaseRef,
@@ -129,7 +147,8 @@ async function openCertWindowFromGithubPr(req, res, payload, { sourceAction }) {
     githubOwner: owner,
     githubRepo: repo,
     githubBranch: branch,
-    authorProvenance: deriveAuthorProvenanceFromGithubPr(payload)
+    authorProvenance: deriveAuthorProvenanceFromGithubPr(payload),
+    riskProfile: prRiskProfile
   });
 
   if (out.reused) {
@@ -427,6 +446,8 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
       sarif,
       dependency_audit,
       api_diff,
+      changed_files,
+      labels,
       release_id,
       release_ref,
       version,
@@ -458,6 +479,13 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
 
     if (!release && sha) {
       const ref = release_ref || version || `ci@${sha.slice(0, 8)}`;
+      const ciPolicy = await getWorkspacePolicy(req.params.workspaceId);
+      const ciRiskProfile = buildReleaseRiskProfile({
+        changedFiles: Array.isArray(changed_files) ? changed_files : [],
+        labels: Array.isArray(labels) ? labels : [],
+        releaseType: "model_update",
+        customRules: parseWorkspaceRiskRules(ciPolicy)
+      });
       const opened = await openReleaseSession({
         workspaceId: req.params.workspaceId,
         version: version || ref,
@@ -481,6 +509,7 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
           actor_name: "ci_webhook",
           source: "ci_webhook"
         }),
+        riskProfile: ciRiskProfile,
         auditEventType: "RELEASE_TRIGGERED",
         auditActorName: "ci_webhook"
       });
@@ -493,6 +522,31 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
           hint: "apply verdikt:rc label first or provide matching commit_sha/pr_number/repo"
         }
       });
+    }
+    if (
+      release.status === "COLLECTING" &&
+      (Array.isArray(changed_files) || Array.isArray(labels))
+    ) {
+      const existingProfile = parseReleaseRiskProfile(release) || {};
+      const ciPolicy = await getWorkspacePolicy(req.params.workspaceId);
+      const mergedProfile = buildReleaseRiskProfile({
+        changedFiles: [
+          ...(Array.isArray(existingProfile.changed_files) ? existingProfile.changed_files : []),
+          ...(Array.isArray(changed_files) ? changed_files : [])
+        ],
+        labels: [
+          ...(Array.isArray(existingProfile.labels) ? existingProfile.labels : []),
+          ...(Array.isArray(labels) ? labels : [])
+        ],
+        releaseType: release.release_type || existingProfile.release_type || null,
+        customRules: parseWorkspaceRiskRules(ciPolicy)
+      });
+      const serialized = JSON.stringify(mergedProfile);
+      await run("UPDATE releases SET risk_profile_json = $1 WHERE id = $2 AND status = 'COLLECTING'", [
+        serialized,
+        release.id
+      ]);
+      release = { ...release, risk_profile_json: serialized };
     }
     const structuredMapped = payload !== undefined ? mapIntegrationSignals(provider, payload) : { signals: {} };
     const ciMapped = mapIntegrationSignals("ci", {

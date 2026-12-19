@@ -15,6 +15,7 @@ const { buildGateCertification } = require("./gateCertification");
 const { buildGateRemediation } = require("./gateRemediation");
 const { log, inc } = require("../lib/observability");
 const { CERT_LIKE, BLOCKED_OR_COLLECTING } = require("../lib/releaseStatus");
+const { resolveEffectiveThresholdMapForRelease } = require("../lib/riskAdaptiveSignals");
 
 /**
  * Resolve threshold + signal maps for gate / cert / remediation builders.
@@ -26,19 +27,35 @@ const { CERT_LIKE, BLOCKED_OR_COLLECTING } = require("../lib/releaseStatus");
 async function resolveGateEvidence(release) {
   const snapshot = await certificationSnapshots.getCertificationSnapshot(release.id);
   if (snapshot) {
+    let riskProfileSummary = null;
+    if (release?.risk_profile_json) {
+      const [baseThresholdMap, policy] = await Promise.all([
+        workspaceConfig.getThresholdMap(release.workspace_id),
+        workspaceConfig.getWorkspacePolicy(release.workspace_id)
+      ]);
+      riskProfileSummary = resolveEffectiveThresholdMapForRelease(
+        baseThresholdMap,
+        release,
+        policy
+      ).summary;
+    }
     return {
       thresholdMap: snapshot.threshold_map || {},
       latest: snapshot.signal_map || {},
       snapshot,
-      source: "snapshot"
+      source: "snapshot",
+      riskProfileSummary
     };
   }
 
-  const [thresholdMap, latest] = await Promise.all([
+  const [baseThresholdMap, latest, policy] = await Promise.all([
     workspaceConfig.getThresholdMap(release.workspace_id),
-    verdictEngine.getLatestSignalMap(release.id)
+    verdictEngine.getLatestSignalMap(release.id),
+    workspaceConfig.getWorkspacePolicy(release.workspace_id)
   ]);
-  return { thresholdMap, latest, snapshot: null, source: "live" };
+  const { effectiveThresholdMap: thresholdMap, summary: riskProfileSummary } =
+    resolveEffectiveThresholdMapForRelease(baseThresholdMap, release, policy);
+  return { thresholdMap, latest, snapshot: null, source: "live", riskProfileSummary };
 }
 
 /**

@@ -68,7 +68,15 @@ server.registerTool(
           agent_model: z.string().optional().describe("Model identifier used to author the change")
         })
         .optional()
-        .describe("Optional author metadata recorded in the frozen certification record")
+        .describe("Optional author metadata recorded in the frozen certification record"),
+      changed_files: z
+        .array(z.string())
+        .optional()
+        .describe("Optional list of file paths modified in this PR/commit (e.g. git diff --name-only) used for risk-adaptive required signals"),
+      labels: z
+        .array(z.string())
+        .optional()
+        .describe("Optional PR labels (e.g. security, breaking-change, dependencies) used for risk classification")
     }
   },
   async ({
@@ -82,7 +90,9 @@ server.registerTool(
     github_branch,
     callback_url,
     ai_context,
-    author_provenance
+    author_provenance,
+    changed_files,
+    labels
   }) => {
     const sessionId = ensureSessionId({ sessionId: session_id, createIfMissing: true });
     const out = await apiRequest(
@@ -98,7 +108,9 @@ server.registerTool(
         github_branch: github_branch || null,
         callback_url: callback_url || null,
         ai_context: ai_context || {},
-        ...(author_provenance ? { author_provenance } : {})
+        ...(author_provenance ? { author_provenance } : {}),
+        ...(Array.isArray(changed_files) ? { changed_files } : {}),
+        ...(Array.isArray(labels) ? { labels } : {})
       },
       requestOpts({ session_id: sessionId, createSessionIfMissing: false })
     );

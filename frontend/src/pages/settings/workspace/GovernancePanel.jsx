@@ -11,6 +11,7 @@ export default function GovernancePanel({ section, wsId, toast }) {
 
   const [gateMode, setGateMode] = useState("default");
   const [evidenceIndependenceMode, setEvidenceIndependenceMode] = useState("off");
+  const [riskAdaptiveMode, setRiskAdaptiveMode] = useState("off");
   const [escalationEmail, setEscalationEmail] = useState("");
   const [escalationSlaHours, setEscalationSlaHours] = useState(24);
   const [policySaving, setPolicySaving] = useState(false);
@@ -32,6 +33,11 @@ export default function GovernancePanel({ section, wsId, toast }) {
           p.evidence_independence_mode === "require_independent_verifier" ||
             p.evidence_independence_mode === "require_external_source"
             ? p.evidence_independence_mode
+            : "off"
+        );
+        setRiskAdaptiveMode(
+          p.risk_adaptive_signals_mode === "advisory" || p.risk_adaptive_signals_mode === "enforce"
+            ? p.risk_adaptive_signals_mode
             : "off"
         );
         setEscalationEmail(p.escalation_notify_email || "");
@@ -101,6 +107,7 @@ export default function GovernancePanel({ section, wsId, toast }) {
           body: JSON.stringify({
             gate_mode: gateMode,
             evidence_independence_mode: evidenceIndependenceMode,
+            risk_adaptive_signals_mode: riskAdaptiveMode,
             escalation_notify_email: escalationEmail.trim() || null,
             escalation_sla_hours: Number(escalationSlaHours) || 24
           })
@@ -266,6 +273,24 @@ export default function GovernancePanel({ section, wsId, toast }) {
             </select>
             <div className="field-hint">
               Controls whether an agent can satisfy the merge gate with signals from its own session or key, or must use independent external verification.
+            </div>
+          </div>
+          <div className="field" style={{ maxWidth: 480, marginTop: 12 }}>
+            <label className="field-label">Risk-adaptive required signals</label>
+            <select
+              className="inp"
+              value={riskAdaptiveMode}
+              onChange={(e) => setRiskAdaptiveMode(e.target.value)}
+              style={{ marginTop: 6 }}
+            >
+              <option value="off">Off — use static required signals only (default)</option>
+              <option value="advisory">Advisory — classify PR risk &amp; recommend signals without blocking</option>
+              <option value="enforce">
+                Enforce — dynamically require adopted risk-domain signals on sensitive diffs
+              </option>
+            </select>
+            <div className="field-hint">
+              Elevates adopted security, dependency, API contract, and AI signals when a PR touches sensitive paths (e.g. <code>auth/</code>, <code>migrations/</code>, lockfiles, OpenAPI/proto specs, or prompt files).
             </div>
           </div>
           <div className="field" style={{ maxWidth: 480, marginTop: 12 }}>

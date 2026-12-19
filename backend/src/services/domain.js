@@ -28,6 +28,7 @@ const {
   parseReleaseAuthorProvenance,
   summarizeReleaseProvenance
 } = require("../lib/provenance");
+const { resolveEffectiveThresholdMapForRelease } = require("../lib/riskAdaptiveSignals");
 const { writeAudit } = require("./audit");
 const { computeEarlyWarnings, persistEarlyWarning } = require("./earlyWarning");
 const { broadcastToRelease } = require("./sseManager");
@@ -92,15 +93,21 @@ async function evaluateReleaseAfterSignalIngest(release, releaseId, source, inpu
   const skipReason = (row) =>
     evaluationSkipReason(row) || (expectedStatus && row.status !== expectedStatus ? "status_changed" : null);
   const freshRow = await queryOne(
-    "SELECT status, environment, collection_deadline FROM releases WHERE id = $1",
+    "SELECT status, environment, collection_deadline, risk_profile_json, release_type FROM releases WHERE id = $1",
     [releaseId]
   );
   if (skipReason(freshRow)) return null;
 
-  const [latest, thresholdMap] = await Promise.all([
+  const [latest, baseThresholdMap, policy] = await Promise.all([
     getLatestSignalMap(releaseId),
-    getThresholdMap(release.workspace_id)
+    getThresholdMap(release.workspace_id),
+    getWorkspacePolicy(release.workspace_id)
   ]);
+  const { effectiveThresholdMap: thresholdMap } = resolveEffectiveThresholdMapForRelease(
+    baseThresholdMap,
+    freshRow,
+    policy
+  );
   const missingRequiredSignals = await getMissingRequiredSignals(
     release.workspace_id,
     releaseId,

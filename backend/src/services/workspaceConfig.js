@@ -31,6 +31,12 @@ function normalizePolicyRow(row) {
   ) {
     out.evidence_independence_mode = "off";
   }
+  if (
+    !out.risk_adaptive_signals_mode ||
+    !["off", "advisory", "enforce"].includes(out.risk_adaptive_signals_mode)
+  ) {
+    out.risk_adaptive_signals_mode = "off";
+  }
   return out;
 }
 

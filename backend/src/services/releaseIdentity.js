@@ -262,6 +262,7 @@ async function openReleaseSession({
   githubBranch = null,
   callbackUrl = null,
   authorProvenance = null,
+  riskProfile = null,
   auditEventType = "RELEASE_TRIGGERED",
   auditActorType = "SYSTEM",
   auditActorName = null
@@ -273,6 +274,10 @@ async function openReleaseSession({
   const authorProvenanceJson =
     authorProvenance && typeof authorProvenance === "object"
       ? JSON.stringify(authorProvenance)
+      : null;
+  const riskProfileJson =
+    riskProfile && typeof riskProfile === "object"
+      ? JSON.stringify(riskProfile)
       : null;
 
   const windowMins = Number.isFinite(+collectionWindowMinutes)
@@ -311,8 +316,8 @@ async function openReleaseSession({
             id, workspace_id, version, release_type, environment, status, created_at, updated_at,
             release_ref, trigger_source, mappings_json, collection_deadline, verdict_issued_at,
             ai_context_json, commit_sha, pr_number, callback_url, github_owner, github_repo, github_branch,
-            author_provenance_json
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
+            author_provenance_json, risk_profile_json
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
           [
             releaseId,
             workspaceId,
@@ -334,7 +339,8 @@ async function openReleaseSession({
             owner,
             repo,
             branch,
-            authorProvenanceJson
+            authorProvenanceJson,
+            riskProfileJson
           ]
         );
 
@@ -384,8 +390,8 @@ async function openReleaseSession({
       id, workspace_id, version, release_type, environment, status, created_at, updated_at,
       release_ref, trigger_source, mappings_json, collection_deadline, verdict_issued_at,
       ai_context_json, commit_sha, pr_number, callback_url, github_owner, github_repo, github_branch,
-      author_provenance_json
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
+      author_provenance_json, risk_profile_json
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
     [
       releaseId,
       workspaceId,
@@ -407,7 +413,8 @@ async function openReleaseSession({
       owner,
       repo,
       branch,
-      authorProvenanceJson
+      authorProvenanceJson,
+      riskProfileJson
     ]
   );
 
