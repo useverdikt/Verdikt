@@ -12,7 +12,8 @@ const { nowIso } = require("../lib/time");
 const KNOWN_SIGNAL_IDS = new Set([
   ...Object.keys(sharedPkg.signalAliasMap),
   ...Object.values(sharedPkg.signalAliasMap),
-  ...(sharedPkg.aiSignalIds || [])
+  ...(sharedPkg.aiSignalIds || []),
+  ...(sharedPkg.securitySignalIds || [])
 ]);
 
 function validateSignalPayload(rawSignals) {

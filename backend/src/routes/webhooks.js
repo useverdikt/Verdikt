@@ -40,6 +40,7 @@ const { ackGitHubWebhookFailure } = require("../lib/githubWebhookAck");
 
 const {
   AI_SIGNAL_DEFINITIONS,
+  SECURITY_SIGNAL_IDS,
   DEFAULT_COLLECTION_WINDOW_MINUTES,
   GITHUB_WEBHOOK_SECRET
 } = config;
@@ -365,7 +366,10 @@ app.post("/api/workspaces/:workspaceId/integrations/evals", webhookRateLimit, as
   if (!mappedSignalIds.length) {
     return sendError(res, req, 400, "no supported numeric signals found in payload", {
       details: {
-        supported_signal_ids: Object.keys(AI_SIGNAL_DEFINITIONS).concat(["p95latency", "p99latency"])
+        supported_signal_ids: Object.keys(AI_SIGNAL_DEFINITIONS).concat(
+          ["p95latency", "p99latency"],
+          SECURITY_SIGNAL_IDS
+        )
       }
     });
   }
@@ -374,14 +378,19 @@ app.post("/api/workspaces/:workspaceId/integrations/evals", webhookRateLimit, as
     mappedSignals: mapped.signals,
     source: ingestSource,
     idempotencyKey,
-    auditDetails: { provider: String(provider), ingest_mode: "workspace_webhook" }
+    auditDetails: {
+      provider: String(provider),
+      ingest_mode: "workspace_webhook",
+      ...(mapped.mapper_meta ? { mapper_meta: mapped.mapper_meta } : {})
+    }
   });
   return res.json({
     ...out,
     integration: {
       provider: String(provider),
       mapped_signal_ids: mappedSignalIds,
-      ingest_mode: "workspace_webhook"
+      ingest_mode: "workspace_webhook",
+      ...(mapped.mapper_meta ? { mapper_meta: mapped.mapper_meta } : {})
     }
   });
   } catch (e) {
@@ -401,7 +410,12 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
       repo_owner,
       repo_name,
       github_branch,
-      signals = {},
+      signals,
+      provider = "ci",
+      payload,
+      sarif,
+      dependency_audit,
+      api_diff,
       release_id,
       release_ref,
       version,
@@ -412,8 +426,13 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
     if (!release_id && !sha) {
       return sendError(res, req, 400, "commit_sha or release_id is required");
     }
-    if (!signals || typeof signals !== "object" || Array.isArray(signals)) {
+    const hasStructuredPayload =
+      payload !== undefined || sarif !== undefined || dependency_audit !== undefined || api_diff !== undefined;
+    if (signals !== undefined && (!signals || typeof signals !== "object" || Array.isArray(signals))) {
       return sendError(res, req, 400, "signals must be an object of signal_id -> numeric value");
+    }
+    if (signals === undefined && !hasStructuredPayload) {
+      return sendError(res, req, 400, "signals or structured payload (payload, sarif, dependency_audit, api_diff) is required");
     }
 
     let release = await resolveReleaseForWorkspaceIngest(req.params.workspaceId, {
@@ -459,8 +478,16 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
         }
       });
     }
-    const mapped = mapIntegrationSignals("ci", { signals });
-    const mappedSignalIds = Object.keys(mapped.signals);
+    const structuredMapped = payload !== undefined ? mapIntegrationSignals(provider, payload) : { signals: {} };
+    const ciMapped = mapIntegrationSignals("ci", {
+      ...(signals ? { signals } : {}),
+      ...(sarif !== undefined ? { sarif } : {}),
+      ...(dependency_audit !== undefined ? { dependency_audit } : {}),
+      ...(api_diff !== undefined ? { api_diff } : {})
+    });
+    const mergedSignals = { ...structuredMapped.signals, ...ciMapped.signals };
+    const mapperMeta = structuredMapped.mapper_meta || ciMapped.mapper_meta || null;
+    const mappedSignalIds = Object.keys(mergedSignals);
     const ingestSource = typeof source === "string" && source.trim() ? source.trim() : "ci_webhook";
     const idempotencyKey = resolveIntegrationIdempotencyKey(req, [
       req.headers["x-github-delivery"]
@@ -474,9 +501,10 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
         inserted_count: 0,
         release_id: release.id,
         integration: {
-          provider: "ci",
+          provider: String(provider),
           mapped_signal_ids: mappedSignalIds,
-          ingest_mode: "ci_webhook"
+          ingest_mode: "ci_webhook",
+          ...(mapperMeta ? { mapper_meta: mapperMeta } : {})
         }
       });
     }
@@ -492,35 +520,35 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
     if (!mappedSignalIds.length) {
       return sendError(res, req, 400, "no supported numeric signals found in payload", {
         details: {
-          supported_signal_ids: Object.keys(AI_SIGNAL_DEFINITIONS).concat([
-            "p95latency",
-            "p99latency",
-            "smoke",
-            "e2e_regression"
-          ])
+          supported_signal_ids: Object.keys(AI_SIGNAL_DEFINITIONS).concat(
+            ["p95latency", "p99latency", "smoke", "e2e_regression"],
+            SECURITY_SIGNAL_IDS
+          )
         }
       });
     }
     const out = await ingestIntegrationSignals({
       release,
-      mappedSignals: mapped.signals,
+      mappedSignals: mergedSignals,
       source: ingestSource,
       idempotencyKey,
       auditDetails: {
-        provider: "ci",
+        provider: String(provider),
         ingest_mode: "ci_webhook",
         commit_sha: sha,
         pr_number: pr_number ?? null,
-        repo: repo_owner && repo_name ? `${repo_owner}/${repo_name}` : null
+        repo: repo_owner && repo_name ? `${repo_owner}/${repo_name}` : null,
+        ...(mapperMeta ? { mapper_meta: mapperMeta } : {})
       }
     });
     return res.json({
       ...out,
       release_id: release.id,
       integration: {
-        provider: "ci",
+        provider: String(provider),
         mapped_signal_ids: mappedSignalIds,
-        ingest_mode: "ci_webhook"
+        ingest_mode: "ci_webhook",
+        ...(mapperMeta ? { mapper_meta: mapperMeta } : {})
       }
     });
   } catch (e) {

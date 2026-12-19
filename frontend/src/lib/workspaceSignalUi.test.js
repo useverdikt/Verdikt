@@ -5,6 +5,7 @@ import {
   buildCustomSignalSourceGroups,
   buildDetailSignalRows,
   definitionToSignalMeta,
+  LIBRARY_CATEGORY_LABELS,
   resolveSignalMeta
 } from "./workspaceSignalUi.js";
 import { SIGNAL_SOURCE_SECTIONS } from "./releaseSourceLanes.js";
@@ -133,5 +134,10 @@ describe("workspaceSignalUi", () => {
     expect(options.find((o) => o.id === "zizkadb")?.label).toMatch(/API push/i);
     expect(groups.find((g) => g.id === "ai_eval")?.options.some((o) => o.id === "braintrust")).toBe(true);
     expect(groups.find((g) => g.id === "partner")?.options.some((o) => o.id === "zizkadb")).toBe(true);
+  });
+
+  it("exposes human labels for security and contracts library categories", () => {
+    expect(LIBRARY_CATEGORY_LABELS.security).toBe("Security");
+    expect(LIBRARY_CATEGORY_LABELS.contracts).toBe("API & Schema Contracts");
   });
 });

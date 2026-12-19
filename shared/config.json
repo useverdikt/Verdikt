@@ -10,6 +10,46 @@
   ],
   "emergencyReleaseTypes": ["incident_hotfix"],
   "aiSignalIds": ["accuracy", "safety", "tone", "hallucination", "relevance"],
+  "securitySignalIds": [
+    "security_critical",
+    "security_high",
+    "dependency_critical",
+    "breaking_api_changes"
+  ],
+  "securitySignalDefinitions": {
+    "security_critical": {
+      "label": "Critical Security Findings",
+      "direction": "max",
+      "unit": "findings",
+      "category": "security",
+      "sourceHints": ["sarif", "codeql", "semgrep", "ci"],
+      "description": "Critical-severity SAST or code-scanning findings from SARIF (CodeQL, Semgrep, GitHub Code Scanning)."
+    },
+    "security_high": {
+      "label": "High Security Findings",
+      "direction": "max",
+      "unit": "findings",
+      "category": "security",
+      "sourceHints": ["sarif", "codeql", "semgrep", "ci"],
+      "description": "High-severity SAST or code-scanning findings from SARIF (CodeQL, Semgrep, GitHub Code Scanning)."
+    },
+    "dependency_critical": {
+      "label": "Critical Dependency Vulnerabilities",
+      "direction": "max",
+      "unit": "vulns",
+      "category": "security",
+      "sourceHints": ["dependency_audit", "npm_audit", "snyk", "trivy", "ci"],
+      "description": "Critical-severity vulnerable dependencies reported by npm audit, Snyk, Trivy, or OSV."
+    },
+    "breaking_api_changes": {
+      "label": "Breaking API / Schema Changes",
+      "direction": "max",
+      "unit": "changes",
+      "category": "contracts",
+      "sourceHints": ["api_diff", "oasdiff", "buf", "graphql_inspector", "ci"],
+      "description": "Breaking OpenAPI, GraphQL, protobuf, or schema contract changes detected in CI."
+    }
+  },
   "aiSignalDefinitions": {
     "accuracy": {
       "label": "Accuracy",
@@ -74,7 +114,32 @@
     "errorunderload": "errorunderload",
     "recovery": "recovery",
     "oomrate": "oomrate",
-    "oom_rate": "oomrate"
+    "oom_rate": "oomrate",
+    "security_critical": "security_critical",
+    "sarif_critical": "security_critical",
+    "sast_critical": "security_critical",
+    "codeql_critical": "security_critical",
+    "semgrep_critical": "security_critical",
+    "critical_security_findings": "security_critical",
+    "security_high": "security_high",
+    "sarif_high": "security_high",
+    "sast_high": "security_high",
+    "codeql_high": "security_high",
+    "semgrep_high": "security_high",
+    "high_security_findings": "security_high",
+    "dependency_critical": "dependency_critical",
+    "dep_critical": "dependency_critical",
+    "vuln_critical": "dependency_critical",
+    "cve_critical": "dependency_critical",
+    "npm_audit_critical": "dependency_critical",
+    "snyk_critical": "dependency_critical",
+    "trivy_critical": "dependency_critical",
+    "breaking_api_changes": "breaking_api_changes",
+    "breaking_changes": "breaking_api_changes",
+    "api_breaking_changes": "breaking_api_changes",
+    "schema_breaking_changes": "breaking_api_changes",
+    "contract_breaking_changes": "breaking_api_changes",
+    "oasdiff_breaking": "breaking_api_changes"
   },
   "signalThresholdDirections": {
     "accuracy": "min",
@@ -102,7 +167,11 @@
     "crashrate": "max",
     "anrrate": "max",
     "errorrate": "max",
-    "oomrate": "max"
+    "oomrate": "max",
+    "security_critical": "max",
+    "security_high": "max",
+    "dependency_critical": "max",
+    "breaking_api_changes": "max"
   },
   "signalSourceMap": {
     "braintrust": ["accuracy", "safety", "tone", "hallucination", "relevance"],
@@ -183,6 +252,10 @@
     "safety_delta": 5,
     "tone_delta": 5,
     "hallucination_delta": 5,
-    "relevance_delta": 5
+    "relevance_delta": 5,
+    "security_critical": 0,
+    "security_high": 0,
+    "dependency_critical": 0,
+    "breaking_api_changes": 0
   }
 }

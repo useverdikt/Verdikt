@@ -12,7 +12,8 @@ const { queryAll } = require("../database");
 const sharedPkg = require("../lib/sharedPkg");
 const { normaliseSignalKey } = sharedPkg;
 const { analyzeReleaseDeltas } = require("./delta");
-const { AI_SIGNAL_IDS, SIGNAL_ALIAS_MAP } = require("../config");
+const { AI_SIGNAL_IDS, SECURITY_SIGNAL_IDS, SIGNAL_ALIAS_MAP } = require("../config");
+const { mapSecurityContractPayload } = require("../lib/securityContractMappers");
 const { getThresholdMap } = require("./workspaceConfig");
 const {
   isSignalRequiredForRelease
@@ -22,10 +23,13 @@ const { evaluateFrozenEvidence } = require("@useverdikt/shared/verdictEngine");
 
 // ─── Signal value guard ───────────────────────────────────────────────────────
 
+const SECURITY_SIGNAL_ID_SET = new Set(SECURITY_SIGNAL_IDS || []);
+
 function isAllowedSignalValue(signalId, value) {
   if (typeof value !== "number" || !Number.isFinite(value)) return false;
   if (AI_SIGNAL_IDS.includes(signalId)) return value >= 0 && value <= 100;
   const sid = String(signalId);
+  if (SECURITY_SIGNAL_ID_SET.has(sid)) return Number.isInteger(value) && value >= 0 && value <= 1e9;
   if (sid.includes("latency") || sid === "startup" || sid === "screenload") return value >= 0 && value <= 1e9;
   return Math.abs(value) <= 1e15;
 }
@@ -113,9 +117,15 @@ async function computeVerdict(
 // ─── Integration helpers ──────────────────────────────────────────────────────
 
 function mapIntegrationSignals(provider, payload) {
-  const src = payload && typeof payload === "object" ? payload : {};
-  const candidates = [src.signals, src.metrics, src.scores, src.results, src];
   const out = {};
+  const structured = mapSecurityContractPayload(provider, payload);
+  if (structured?.signals) {
+    for (const [signalId, value] of Object.entries(structured.signals)) {
+      if (isAllowedSignalValue(signalId, value)) out[signalId] = value;
+    }
+  }
+  const src = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+  const candidates = [src.signals, src.metrics, src.scores, src.results, src];
   for (const obj of candidates) {
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
     for (const [rawKey, rawValue] of Object.entries(obj)) {
@@ -124,7 +134,7 @@ function mapIntegrationSignals(provider, payload) {
       if (mapped && isAllowedSignalValue(mapped, rawValue)) out[mapped] = rawValue;
     }
   }
-  return { provider, signals: out };
+  return structured?.meta ? { provider, signals: out, mapper_meta: structured.meta } : { provider, signals: out };
 }
 
 const { resolveReleaseForWorkspaceIngest } = require("./releaseIdentity");

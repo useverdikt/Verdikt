@@ -69,6 +69,8 @@ const WEBHOOK_RATE_LIMIT_PER_MINUTE = Number(process.env.WEBHOOK_RATE_LIMIT_PER_
 const ALLOWED_RELEASE_TYPES = sharedPkg.getAllowedReleaseTypesSet();
 const AI_SIGNAL_IDS = sharedPkg.aiSignalIds;
 const AI_SIGNAL_DEFINITIONS = sharedPkg.aiSignalDefinitions;
+const SECURITY_SIGNAL_IDS = sharedPkg.securitySignalIds || [];
+const SECURITY_SIGNAL_DEFINITIONS = sharedPkg.securitySignalDefinitions || {};
 const SIGNAL_ALIAS_MAP = sharedPkg.signalAliasMap;
 
 /** HttpOnly session cookie name (JWT). CSRF uses a separate readable cookie + X-CSRF-Token header. */
@@ -221,6 +223,8 @@ module.exports = {
   ALLOWED_RELEASE_TYPES,
   AI_SIGNAL_IDS,
   AI_SIGNAL_DEFINITIONS,
+  SECURITY_SIGNAL_IDS,
+  SECURITY_SIGNAL_DEFINITIONS,
   SIGNAL_ALIAS_MAP,
   AUTH_COOKIE_NAME,
   CSRF_COOKIE_NAME,

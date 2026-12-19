@@ -30,6 +30,8 @@ const {
   resolveIntegrationIdempotencyKey
 } = require("./_shared");
 
+const { SECURITY_SIGNAL_IDS } = require("../../config");
+
 module.exports = function registerRoutes(app) {
   app.post("/api/releases/:releaseId/signals", authMiddleware, requireReleaseAccess, requireNonViewer, signalIngestRateLimit, async (req, res) => {
     const parsedBody = parseRequestBody(signalIngestBodySchema, req, res, {
@@ -121,7 +123,10 @@ module.exports = function registerRoutes(app) {
     if (!Object.keys(mapped.signals).length) {
       return sendError(res, req, 400, "no supported numeric signals found in payload", {
         details: {
-          supported_signal_ids: Object.keys(AI_SIGNAL_DEFINITIONS).concat(["p95latency", "p99latency"])
+          supported_signal_ids: Object.keys(AI_SIGNAL_DEFINITIONS).concat(
+            ["p95latency", "p99latency"],
+            SECURITY_SIGNAL_IDS
+          )
         }
       });
     }
@@ -138,7 +143,8 @@ module.exports = function registerRoutes(app) {
           duplicate: true,
           integration: {
             provider: String(provider),
-            mapped_signal_ids: Object.keys(mapped.signals)
+            mapped_signal_ids: Object.keys(mapped.signals),
+            ...(mapped.mapper_meta ? { mapper_meta: mapped.mapper_meta } : {})
           }
         });
       }
@@ -156,13 +162,17 @@ module.exports = function registerRoutes(app) {
       mappedSignals: mapped.signals,
       source: ingestSource,
       idempotencyKey,
-      auditDetails: { provider: String(provider) }
+      auditDetails: {
+        provider: String(provider),
+        ...(mapped.mapper_meta ? { mapper_meta: mapped.mapper_meta } : {})
+      }
     });
     return res.json({
       ...out,
       integration: {
         provider: String(provider),
-        mapped_signal_ids: Object.keys(mapped.signals)
+        mapped_signal_ids: Object.keys(mapped.signals),
+        ...(mapped.mapper_meta ? { mapper_meta: mapped.mapper_meta } : {})
       }
     });
   });

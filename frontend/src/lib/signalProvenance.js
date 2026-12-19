@@ -81,7 +81,9 @@ export function classifySignalSource(source) {
   if (!s) return "manual";
   if (s.startsWith("pulled:")) return "integration";
   if (s.startsWith("simulator:")) return "simulator";
-  if (s === "agent" || s.startsWith("ci") || s.includes("webhook") || s.startsWith("csv:")) return "programmatic";
+  if (s === "agent" || s.startsWith("ci") || s.includes("webhook") || s.startsWith("csv:") || s.startsWith("integration:")) {
+    return "programmatic";
+  }
   if (s === "manual") return "manual";
   return "unknown";
 }

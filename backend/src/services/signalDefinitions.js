@@ -16,6 +16,8 @@ function humanizeSignalId(signalId) {
 function inferUnit(signalId, direction) {
   const id = String(signalId || "");
   if (sharedPkg.aiSignalIds?.includes(id)) return "%";
+  const secMeta = sharedPkg.securitySignalDefinitions?.[id];
+  if (secMeta?.unit) return secMeta.unit;
   if (id.includes("latency")) return "ms";
   if (id.includes("rate") && direction === "max") return "%";
   if (id === "fps") return "fps";
@@ -60,6 +62,7 @@ async function getStoredThresholdRow(workspaceId, signalId) {
 function buildLibrarySeedRows() {
   const rows = [];
   const defs = sharedPkg.aiSignalDefinitions || {};
+  const secDefs = sharedPkg.securitySignalDefinitions || {};
   const directions = sharedPkg.signalThresholdDirections || {};
   const defaults = sharedPkg.defaultThresholds || {};
   const now = nowIso();
@@ -85,7 +88,30 @@ function buildLibrarySeedRows() {
     });
   }
 
-  const extraSignals = Object.keys(defaults).filter((id) => !defs[id] && !id.endsWith("_delta"));
+  for (const [signalId, meta] of Object.entries(secDefs)) {
+    const direction = directions[signalId] || meta.direction || "max";
+    const suggested =
+      defaults[signalId] != null
+        ? direction === "max"
+          ? { max: defaults[signalId] }
+          : { min: defaults[signalId] }
+        : null;
+    rows.push({
+      signal_id: signalId,
+      display_name: meta.label || humanizeSignalId(signalId),
+      description: meta.description || null,
+      direction,
+      unit: meta.unit || inferUnit(signalId, direction),
+      suggested_threshold_json: suggested ? JSON.stringify(suggested) : null,
+      source_hints_json: JSON.stringify(Array.isArray(meta.sourceHints) ? meta.sourceHints : ["ci"]),
+      category: meta.category || "security",
+      created_at: now
+    });
+  }
+
+  const extraSignals = Object.keys(defaults).filter(
+    (id) => !defs[id] && !secDefs[id] && !id.endsWith("_delta")
+  );
   for (const signalId of extraSignals) {
     const direction = directions[signalId] || "min";
     const suggested =
@@ -148,6 +174,39 @@ function buildConnectorSeedRows() {
   ]) {
     rows.push(entry);
   }
+  // Security & contract CI push formats
+  for (const entry of [
+    {
+      source_id: "sarif",
+      signal_id: "security_critical",
+      display_name: "Critical Security Findings",
+      direction: "max",
+      ingest_mode: "push"
+    },
+    {
+      source_id: "sarif",
+      signal_id: "security_high",
+      display_name: "High Security Findings",
+      direction: "max",
+      ingest_mode: "push"
+    },
+    {
+      source_id: "dependency_audit",
+      signal_id: "dependency_critical",
+      display_name: "Critical Dependency Vulnerabilities",
+      direction: "max",
+      ingest_mode: "push"
+    },
+    {
+      source_id: "api_diff",
+      signal_id: "breaking_api_changes",
+      display_name: "Breaking API / Schema Changes",
+      direction: "max",
+      ingest_mode: "push"
+    }
+  ]) {
+    rows.push(entry);
+  }
   rows.push({
     source_id: "custom",
     signal_id: "*",
@@ -160,35 +219,32 @@ function buildConnectorSeedRows() {
 
 async function ensureGlobalCatalogSeeded() {
   if (globalCatalogSeeded.done) return;
-  const libCount = await queryOne("SELECT COUNT(*) AS c FROM signal_library");
-  if (Number(libCount?.c || 0) === 0) {
-    const libRows = buildLibrarySeedRows();
-    if (libRows.length > 0) {
-      const placeholders = [];
-      const params = [];
-      let p = 1;
-      for (const row of libRows) {
-        placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4}, $${p + 5}, $${p + 6}, $${p + 7}, $${p + 8})`);
-        params.push(
-          row.signal_id,
-          row.display_name,
-          row.description,
-          row.direction,
-          row.unit,
-          row.suggested_threshold_json,
-          row.source_hints_json,
-          row.category,
-          row.created_at
-        );
-        p += 9;
-      }
-      await run(
-        `INSERT INTO signal_library (signal_id, display_name, description, direction, unit, suggested_threshold_json, source_hints_json, category, created_at)
-         VALUES ${placeholders.join(", ")}
-         ON CONFLICT (signal_id) DO NOTHING`,
-        params
+  const libRows = buildLibrarySeedRows();
+  if (libRows.length > 0) {
+    const placeholders = [];
+    const params = [];
+    let p = 1;
+    for (const row of libRows) {
+      placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4}, $${p + 5}, $${p + 6}, $${p + 7}, $${p + 8})`);
+      params.push(
+        row.signal_id,
+        row.display_name,
+        row.description,
+        row.direction,
+        row.unit,
+        row.suggested_threshold_json,
+        row.source_hints_json,
+        row.category,
+        row.created_at
       );
+      p += 9;
     }
+    await run(
+      `INSERT INTO signal_library (signal_id, display_name, description, direction, unit, suggested_threshold_json, source_hints_json, category, created_at)
+       VALUES ${placeholders.join(", ")}
+       ON CONFLICT (signal_id) DO NOTHING`,
+      params
+    );
   }
 
   const connRows = buildConnectorSeedRows().filter((row) => row.signal_id !== "*");
