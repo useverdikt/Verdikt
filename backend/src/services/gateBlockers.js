@@ -14,7 +14,8 @@ function buildGateBlockers({
   failedSignals = [],
   remediationDebt = null,
   isEmergencyRelease = false,
-  prodLocked = false
+  prodLocked = false,
+  evidenceIndependence = null
 }) {
   if (gateAllowed) {
     return {
@@ -123,6 +124,28 @@ function buildGateBlockers({
       message: "Strict gate mode requires CERTIFIED without override.",
       next_step:
         "Push a new commit that certifies without override, use incident_hotfix with corroborated incident context, or switch to default gate mode in Settings → Governance."
+    });
+  }
+
+  if (evidenceIndependence?.blocked && !gateAllowed) {
+    const violating = Array.isArray(evidenceIndependence.violating_signal_ids)
+      ? evidenceIndependence.violating_signal_ids
+      : [];
+    const violatingNote = violating.length ? ` (${violating.join(", ")})` : "";
+    const isExternalOnly = evidenceIndependence.mode === "require_external_source";
+    push({
+      type: "evidence_independence",
+      code: evidenceIndependence.code || "self_reported_evidence_blocked",
+      policy_mode: evidenceIndependence.mode,
+      violating_signal_ids: violating,
+      message: `${evidenceIndependence.reason || "Evidence independence policy not satisfied."}${violatingNote}`,
+      next_step: isExternalOnly
+        ? status === "CERTIFIED"
+          ? "Push a new commit and let connected integration pulls or HMAC-signed CI/eval webhooks supply all required signals (direct agent/manual pushes are blocked by workspace policy)."
+          : "Submit required signals via connected integration pulls or HMAC-signed CI/eval webhooks (direct agent/manual pushes cannot satisfy workspace policy)."
+        : status === "CERTIFIED"
+          ? "Push a new commit verified by an independent source (integration pull, HMAC-signed CI/eval webhook, or separate verifier identity) instead of self-reported or simulator signals."
+          : "Have an independent verifier (integration pull, HMAC-signed CI/eval webhook, or separate verifier identity) submit signals instead of self-reported or simulator signals."
     });
   }
 

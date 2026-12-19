@@ -25,6 +25,12 @@ function normalizePolicyRow(row) {
   if (!out.calibration_mode || !["suggest_only", "auto_apply"].includes(out.calibration_mode)) {
     out.calibration_mode = "suggest_only";
   }
+  if (
+    !out.evidence_independence_mode ||
+    !["off", "require_independent_verifier", "require_external_source"].includes(out.evidence_independence_mode)
+  ) {
+    out.evidence_independence_mode = "off";
+  }
   return out;
 }
 

@@ -24,7 +24,9 @@ const {
 const { queryAll } = require("../database");
 const {
   parseReleaseAuthorProvenance,
-  summarizeReleaseProvenance
+  summarizeReleaseProvenance,
+  normalizeEvidenceIndependenceMode,
+  evaluateEvidenceIndependencePolicy
 } = require("../lib/provenance");
 
 async function resolveGateFailedSignals({
@@ -107,33 +109,7 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
   const snapshotMissing = isCertifiedSnapshotMissing(release, evidence);
 
   const mode = resolveGateMode(modeOverride, policy);
-
-  // Remediation debt: after an emergency merge without certification, the
-  // workspace must clear the debt with a clean CERTIFIED release before
-  // non-emergency merges can proceed via override or bypass. Emergency
-  // releases (e.g. incident_hotfix) are exempt so teams can keep fighting a
-  // live incident without being blocked by the circuit breaker. Strict mode
-  // normally requires CERTIFIED without override; emergency hotfixes with
-  // corroborated incident context may still merge on override.
-  const { gateAllowed, strictBlocked, blockedByRemediationDebt } = computeGateAllowance({
-    status: release.status,
-    mode,
-    isEmergencyRelease,
-    incidentCorroborated: !!incidentCorroboration?.eligible,
-    remediationDebtActive: !!remediationDebt.active,
-    snapshotMissing
-  });
-  let gateReason = strictBlocked ? "strict mode requires CERTIFIED without override" : reason;
-  if (blockedByRemediationDebt) gateReason = remediationDebt.message;
-
-  if (snapshotMissing) {
-    gateReason = "certification snapshot is missing; gate blocked until evidence is frozen";
-    log("warn", "gate_snapshot_missing", {
-      releaseId,
-      workspaceId: release.workspace_id,
-      status: release.status
-    });
-  }
+  const independenceMode = normalizeEvidenceIndependenceMode(policy?.evidence_independence_mode);
 
   const [failedSignals, missingRequiredSignals, liveProvenanceRows] = await Promise.all([
     resolveGateFailedSignals({
@@ -160,6 +136,7 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
   const fullProvenance =
     snapshot?.provenance_snapshot ||
     summarizeReleaseProvenance(parseReleaseAuthorProvenance(release), liveProvenanceRows || []);
+  const evidenceIndependence = evaluateEvidenceIndependencePolicy(independenceMode, fullProvenance);
   const gateProvenanceSummary = {
     author_type: fullProvenance.author.author_type,
     agent_name: fullProvenance.author.agent_name || null,
@@ -167,8 +144,42 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
     independent_signals: fullProvenance.summary.independent_signals,
     verified_external_signals: fullProvenance.summary.verified_external_signals,
     self_reported_signals: fullProvenance.summary.self_reported_signals,
-    total_signals: fullProvenance.summary.total_signals
+    total_signals: fullProvenance.summary.total_signals,
+    policy_mode: evidenceIndependence.mode,
+    policy_satisfied: !evidenceIndependence.blocked,
+    violating_signal_ids: evidenceIndependence.violating_signal_ids
   };
+
+  // Remediation debt: after an emergency merge without certification, the
+  // workspace must clear the debt with a clean CERTIFIED release before
+  // non-emergency merges can proceed via override or bypass. Emergency
+  // releases (e.g. incident_hotfix) are exempt so teams can keep fighting a
+  // live incident without being blocked by the circuit breaker. Strict mode
+  // normally requires CERTIFIED without override; emergency hotfixes with
+  // corroborated incident context may still merge on override.
+  const { gateAllowed, strictBlocked, blockedByRemediationDebt, blockedByEvidenceIndependence } =
+    computeGateAllowance({
+      status: release.status,
+      mode,
+      isEmergencyRelease,
+      incidentCorroborated: !!incidentCorroboration?.eligible,
+      remediationDebtActive: !!remediationDebt.active,
+      snapshotMissing,
+      evidenceIndependenceBlocked: evidenceIndependence.blocked
+    });
+  let gateReason = strictBlocked ? "strict mode requires CERTIFIED without override" : reason;
+  if (blockedByRemediationDebt) gateReason = remediationDebt.message;
+  if (blockedByEvidenceIndependence) gateReason = evidenceIndependence.reason;
+
+  if (snapshotMissing) {
+    gateReason = "certification snapshot is missing; gate blocked until evidence is frozen";
+    log("warn", "gate_snapshot_missing", {
+      releaseId,
+      workspaceId: release.workspace_id,
+      status: release.status
+    });
+  }
+
   const blockingSignals = failedSignals.map((f) => f.signal_id).filter(Boolean);
   const collectionAgeMs = computeCollectionAgeMs(release);
   const prodLocked = release.status === "UNCERTIFIED" && isProdEnvironment(release.environment);
@@ -181,7 +192,8 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
     blockedByRemediationDebt,
     snapshotMissing,
     strictBlocked,
-    prodLocked
+    prodLocked,
+    blockedByEvidenceIndependence
   });
   const actionKey = String(action || "unknown").toLowerCase();
   inc(`gate_action_${actionKey}`);
@@ -208,7 +220,8 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
     failedSignals,
     remediationDebt,
     isEmergencyRelease,
-    prodLocked: prodLocked && !blockedByRemediationDebt
+    prodLocked: prodLocked && !blockedByRemediationDebt,
+    evidenceIndependence
   });
 
   const remediation =

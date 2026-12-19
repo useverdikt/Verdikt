@@ -47,6 +47,9 @@ const policyBodySchema = z
     show_override_justification: z.boolean().optional(),
     slack_webhook_url: z.union([z.string(), z.null()]).optional(),
     calibration_mode: z.enum(["auto_apply", "suggest_only"]).optional(),
+    evidence_independence_mode: z
+      .enum(["off", "require_independent_verifier", "require_external_source"])
+      .optional(),
     public_slug: z.union([z.string(), z.null()]).optional(),
     public_display_name: z.union([z.string(), z.null()]).optional()
   })

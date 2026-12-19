@@ -153,6 +153,9 @@ function buildAgentNote(gate) {
     if (gate.snapshot_pending) {
       return "Certification snapshot missing. Wait for backfill/retry; do not merge until evidence is frozen.";
     }
+    if (blockerTypes.has("evidence_independence") && !blockerTypes.has("remediation_debt")) {
+      return "Workspace evidence independence policy blocked merge. Push a new commit verified by an independent external source (integration pull or signed CI/eval webhook).";
+    }
     if (blockerTypes.has("strict_mode") && !blockerTypes.has("remediation_debt")) {
       return "Strict mode requires CERTIFIED without override. Push a new commit that certifies cleanly, or use incident_hotfix with corroborated incident context.";
     }
@@ -201,6 +204,7 @@ async function buildReleaseBrief(release, { mode, auth } = {}) {
     remediation: gate.remediation,
     certification: gate.certification,
     calibration: gate.calibration,
+    provenance: gate.provenance || null,
     hub_links: buildHubLinks({ workspaceId: gate.workspace_id, releaseId: gate.release_id }),
     agent_note: buildAgentNote(gate),
     gate: {

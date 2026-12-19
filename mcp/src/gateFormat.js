@@ -32,9 +32,11 @@ export function formatGateForAgent(out) {
       "Do not merge. Read remediation (summary, failures, suggested_actions) for workspace-specific context, fix root cause, re-post signals if needed, then check_gate again.",
     recover_certification: out?.snapshot_pending
       ? "Do not merge. Certification snapshot is missing — wait for snapshot backfill/retry; gate stays blocked until evidence is frozen."
-      : blockerTypes.has("strict_mode") && !blockerTypes.has("remediation_debt")
-        ? "Do not merge. Strict gate mode requires CERTIFIED without override — push a new commit that certifies cleanly, or use incident_hotfix during corroborated incident context."
-        : "Do not merge. Remediation debt is active — ship a clean CERTIFIED prod release (no override/bypass) to clear the circuit breaker, or use incident_hotfix during corroborated incident context.",
+      : blockerTypes.has("evidence_independence") && !blockerTypes.has("remediation_debt")
+        ? "Do not merge. Workspace evidence independence policy rejected self-reported or non-external signals — push a new commit verified by an independent external source (integration pull or signed CI/eval webhook)."
+        : blockerTypes.has("strict_mode") && !blockerTypes.has("remediation_debt")
+          ? "Do not merge. Strict gate mode requires CERTIFIED without override — push a new commit that certifies cleanly, or use incident_hotfix during corroborated incident context."
+          : "Do not merge. Remediation debt is active — ship a clean CERTIFIED prod release (no override/bypass) to clear the circuit breaker, or use incident_hotfix during corroborated incident context.",
     escalate: blockerTypes.has("prod_locked")
       ? "Do not merge. This production release is locked as UNCERTIFIED and signals cannot change it — call escalate for a human retroactive override, or certify a new commit."
       : "Do not merge. Call escalate tool; wait for human override in Escalations inbox.",
