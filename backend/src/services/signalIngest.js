@@ -14,6 +14,7 @@ const {
   respondToDuplicateSignalIngest,
   replayDuplicateSignalIngestIfPresent
 } = require("./signalIngestIdempotency");
+const { buildSignalProvenance } = require("../lib/provenance");
 
 // ON CONFLICT DO NOTHING ensures duplicate signal rows from concurrent
 // requests with the same idempotency key are silently discarded at the DB level.
@@ -32,7 +33,8 @@ async function ingestReleaseSignals({
   source,
   idempotencyKey = null,
   validateSignal = null,
-  beforeEvaluate = null
+  beforeEvaluate = null,
+  provenance = null
 }) {
   const entries = Object.entries(signals || {});
   const duplicateResponse = await replayDuplicateSignalIngestIfPresent(
@@ -76,16 +78,21 @@ async function ingestReleaseSignals({
         throw error;
       }
       const ts = nowIso();
+      const provenanceJson = JSON.stringify(
+        provenance && typeof provenance === "object"
+          ? provenance
+          : buildSignalProvenance({ source })
+      );
       const placeholders = [];
       const params = [];
       let p = 1;
       for (const [signalId, value] of acceptedEntries) {
-        placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4}, $${p + 5})`);
-        params.push(release.id, signalId, value, source, ts, idempotencyKey);
-        p += 6;
+        placeholders.push(`($${p}, $${p + 1}, $${p + 2}, $${p + 3}, $${p + 4}, $${p + 5}, $${p + 6})`);
+        params.push(release.id, signalId, value, source, ts, idempotencyKey, provenanceJson);
+        p += 7;
       }
       const result = await tx.query(
-        `INSERT INTO signals (release_id, signal_id, value, source, created_at, idempotency_key)
+        `INSERT INTO signals (release_id, signal_id, value, source, created_at, idempotency_key, provenance_json)
          VALUES ${placeholders.join(", ")}
          ON CONFLICT DO NOTHING RETURNING id`,
         params
@@ -150,7 +157,8 @@ async function ingestIntegrationSignals({
   mappedSignals,
   source,
   idempotencyKey = null,
-  auditDetails = {}
+  auditDetails = {},
+  provenance = null
 }) {
   const signalIds = Object.keys(mappedSignals || {});
   if (!signalIds.length) {
@@ -162,6 +170,7 @@ async function ingestIntegrationSignals({
     signals: mappedSignals,
     source,
     idempotencyKey,
+    provenance,
     beforeEvaluate: async () => {
       await writeAudit({
         workspaceId: release.workspace_id,

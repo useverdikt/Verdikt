@@ -261,6 +261,7 @@ async function openReleaseSession({
   githubRepo = null,
   githubBranch = null,
   callbackUrl = null,
+  authorProvenance = null,
   auditEventType = "RELEASE_TRIGGERED",
   auditActorType = "SYSTEM",
   auditActorName = null
@@ -269,6 +270,10 @@ async function openReleaseSession({
 
   const releaseId = `rel_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
   const now = nowIso();
+  const authorProvenanceJson =
+    authorProvenance && typeof authorProvenance === "object"
+      ? JSON.stringify(authorProvenance)
+      : null;
 
   const windowMins = Number.isFinite(+collectionWindowMinutes)
     ? Math.max(5, Math.min(24 * 60, +collectionWindowMinutes))
@@ -305,8 +310,9 @@ async function openReleaseSession({
           `INSERT INTO releases (
             id, workspace_id, version, release_type, environment, status, created_at, updated_at,
             release_ref, trigger_source, mappings_json, collection_deadline, verdict_issued_at,
-            ai_context_json, commit_sha, pr_number, callback_url, github_owner, github_repo, github_branch
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
+            ai_context_json, commit_sha, pr_number, callback_url, github_owner, github_repo, github_branch,
+            author_provenance_json
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
           [
             releaseId,
             workspaceId,
@@ -327,7 +333,8 @@ async function openReleaseSession({
             callbackUrl || null,
             owner,
             repo,
-            branch
+            branch,
+            authorProvenanceJson
           ]
         );
 
@@ -347,7 +354,8 @@ async function openReleaseSession({
             github_owner: owner,
             github_repo: repo,
             github_branch: branch,
-            identity_key: key
+            identity_key: key,
+            ...(authorProvenance ? { author_provenance: authorProvenance } : {})
           },
           tx
         });
@@ -375,8 +383,9 @@ async function openReleaseSession({
     `INSERT INTO releases (
       id, workspace_id, version, release_type, environment, status, created_at, updated_at,
       release_ref, trigger_source, mappings_json, collection_deadline, verdict_issued_at,
-      ai_context_json, commit_sha, pr_number, callback_url, github_owner, github_repo, github_branch
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
+      ai_context_json, commit_sha, pr_number, callback_url, github_owner, github_repo, github_branch,
+      author_provenance_json
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
     [
       releaseId,
       workspaceId,
@@ -397,7 +406,8 @@ async function openReleaseSession({
       callbackUrl || null,
       owner,
       repo,
-      branch
+      branch,
+      authorProvenanceJson
     ]
   );
 
@@ -417,7 +427,8 @@ async function openReleaseSession({
       github_owner: owner,
       github_repo: repo,
       github_branch: branch,
-      identity_key: key
+      identity_key: key,
+      ...(authorProvenance ? { author_provenance: authorProvenance } : {})
     }
   });
 

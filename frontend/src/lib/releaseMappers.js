@@ -36,6 +36,8 @@ export function mapBackendDetailToUi(detail) {
     signalRows: Object.values(rowMap),
     evidenceQuality: release.evidence_quality ?? null,
     evidence_summary: release.evidence_summary ?? null,
+    authorProvenance: release.author_provenance ?? null,
+    provenance: detail.provenance ?? null,
     sources: sourceLanes
   };
   if (release.environment) out.buildRef = release.environment;

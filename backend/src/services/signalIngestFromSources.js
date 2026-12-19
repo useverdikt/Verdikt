@@ -17,6 +17,7 @@ const {
 } = require("./verdictEngine");
 const { buildIntegrationPullWarnings } = require("./integrationPullStatus");
 const { deleteSourceSignalsForUnlockedReleases } = require("./signalSourceCleanup");
+const { buildSignalProvenance } = require("../lib/provenance");
 const { fetchWithTimeout } = require("../lib/fetchWithTimeout");
 const { pickReleaseForIngestFromList, normalizeCommitSha, commitShaMatches } = require("../lib/releaseIngestPick");
 const { metadataMatchesRelease, extractIdentityFromRow } = require("./releaseIdentity");
@@ -464,8 +465,15 @@ async function deleteSignalsForCsvImport(importId) {
 }
 
 async function applyPulledSignals(releaseId, sourceTag, version, signals, outKey) {
-  const insertSql = `INSERT INTO signals (release_id, signal_id, value, source, created_at, idempotency_key)
-     VALUES ($1, $2, $3, $4, $5, $6)`;
+  const insertSql = `INSERT INTO signals (release_id, signal_id, value, source, created_at, idempotency_key, provenance_json)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`;
+  const provenanceJson = JSON.stringify(
+    buildSignalProvenance({
+      source: sourceTag,
+      verifierType: "integration_pull",
+      provider: outKey
+    })
+  );
 
   let n = 0;
   const applied = await transaction(async (tx) => {
@@ -479,7 +487,7 @@ async function applyPulledSignals(releaseId, sourceTag, version, signals, outKey
     await tx.run("DELETE FROM signals WHERE release_id = $1 AND source = $2", [releaseId, sourceTag]);
     for (const [signalId, value] of Object.entries(signals)) {
       const idem = `pull:${outKey}:${version}:${signalId}`;
-      await tx.run(insertSql, [releaseId, signalId, value, sourceTag, nowIso(), idem]);
+      await tx.run(insertSql, [releaseId, signalId, value, sourceTag, nowIso(), idem, provenanceJson]);
       n += 1;
     }
     return true;
@@ -509,8 +517,15 @@ async function applyCsvImportToWorkspace(workspaceId, importId) {
 
   await deleteSignalsForCsvImport(importId);
 
-  const insertSignalSql = `INSERT INTO signals (release_id, signal_id, value, source, created_at, idempotency_key)
-     VALUES ($1, $2, $3, $4, $5, $6)`;
+  const insertSignalSql = `INSERT INTO signals (release_id, signal_id, value, source, created_at, idempotency_key, provenance_json)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`;
+  const csvProvenanceJson = JSON.stringify(
+    buildSignalProvenance({
+      source: `csv:${importId}`,
+      verifierType: "csv_import",
+      provider: "csv"
+    })
+  );
 
   const workspaceReleases = await queryAll(
     "SELECT * FROM releases WHERE workspace_id = $1 ORDER BY created_at DESC",
@@ -576,7 +591,8 @@ async function applyCsvImportToWorkspace(workspaceId, importId) {
             value,
             `csv:${importId}`,
             nowIso(),
-            idem
+            idem,
+            csvProvenanceJson
           ]);
           inserted += 1;
         }

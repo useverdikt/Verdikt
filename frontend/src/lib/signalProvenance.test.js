@@ -1,7 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
   classifySignalSource,
+  formatAuthorProvenanceLabel,
   getEvidenceSummaryLine,
+  independenceStatusMeta,
   latestSignalRowMap
 } from "./signalProvenance.js";
 
@@ -31,5 +33,13 @@ describe("signalProvenance", () => {
       { id: 1, signal_id: "accuracy", source: "simulator:braintrust" }
     ]);
     expect(map.accuracy.source).toBe("pulled:braintrust");
+  });
+
+  it("formats author provenance and independence status metadata", () => {
+    expect(formatAuthorProvenanceLabel({ author_type: "agent", agent_name: "cursor" })).toBe("Agent (cursor)");
+    expect(formatAuthorProvenanceLabel({ author_type: "human", actor_name: "octocat" })).toBe("Human (octocat)");
+    expect(formatAuthorProvenanceLabel({ author_type: "ci" })).toBe("CI pipeline");
+    expect(independenceStatusMeta("independent").label).toBe("Independent verifiers");
+    expect(independenceStatusMeta("self_reported").label).toBe("Self-reported");
   });
 });

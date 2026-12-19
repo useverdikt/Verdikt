@@ -24,6 +24,10 @@
 
 const { queryOne, transaction } = require("../database");
 const { nowIso } = require("../lib/time");
+const {
+  parseReleaseAuthorProvenance,
+  summarizeReleaseProvenance
+} = require("../lib/provenance");
 const { writeAudit } = require("./audit");
 const { computeEarlyWarnings, persistEarlyWarning } = require("./earlyWarning");
 const { broadcastToRelease } = require("./sseManager");
@@ -286,12 +290,21 @@ async function evaluateReleaseAfterSignalIngest(release, releaseId, source, inpu
 
     // Frozen evidence commits with the verdict so the gate never sees a
     // certified release without its snapshot.
+    const provenanceSignalRows = await tx.queryAll(
+      "SELECT id, signal_id, value, source, provenance_json, created_at FROM signals WHERE release_id = $1 ORDER BY id ASC",
+      [releaseId]
+    );
+    const provenanceSnapshot = summarizeReleaseProvenance(
+      parseReleaseAuthorProvenance(release),
+      provenanceSignalRows
+    );
     await certificationSnapshots.persistCertificationSnapshot({
       releaseId,
       workspaceId: release.workspace_id,
       thresholdMap,
       signalMap: latest,
       status: nextStatus,
+      provenanceSnapshot,
       tx
     });
 

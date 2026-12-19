@@ -16,6 +16,7 @@ async function persistCertificationSnapshot({
   thresholdMap,
   signalMap,
   status,
+  provenanceSnapshot = null,
   allowUpdate = false,
   tx = null
 }) {
@@ -23,18 +24,23 @@ async function persistCertificationSnapshot({
   const evidenceHash = computeEvidenceHash(thresholdMap, signalMap);
   const frozenAt = nowIso();
   const statusAtVerdict = String(status || "").toUpperCase();
+  const provenanceJson =
+    provenanceSnapshot && typeof provenanceSnapshot === "object"
+      ? JSON.stringify(provenanceSnapshot)
+      : null;
 
   if (allowUpdate) {
     await runFn(
       `INSERT INTO certification_snapshots
-         (release_id, workspace_id, status_at_verdict, threshold_snapshot_json, signal_snapshot_json, evidence_hash, frozen_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+         (release_id, workspace_id, status_at_verdict, threshold_snapshot_json, signal_snapshot_json, evidence_hash, frozen_at, provenance_snapshot_json)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT(release_id) DO UPDATE SET
          status_at_verdict = excluded.status_at_verdict,
          threshold_snapshot_json = excluded.threshold_snapshot_json,
          signal_snapshot_json = excluded.signal_snapshot_json,
          evidence_hash = excluded.evidence_hash,
-         frozen_at = excluded.frozen_at`,
+         frozen_at = excluded.frozen_at,
+         provenance_snapshot_json = COALESCE(excluded.provenance_snapshot_json, certification_snapshots.provenance_snapshot_json)`,
       [
         releaseId,
         workspaceId,
@@ -42,20 +48,22 @@ async function persistCertificationSnapshot({
         JSON.stringify(thresholdMap || {}),
         JSON.stringify(signalMap || {}),
         evidenceHash,
-        frozenAt
+        frozenAt,
+        provenanceJson
       ]
     );
   } else {
     await runFn(
       `INSERT INTO certification_snapshots
-         (release_id, workspace_id, status_at_verdict, threshold_snapshot_json, signal_snapshot_json, evidence_hash, frozen_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+         (release_id, workspace_id, status_at_verdict, threshold_snapshot_json, signal_snapshot_json, evidence_hash, frozen_at, provenance_snapshot_json)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT(release_id) DO UPDATE SET
          status_at_verdict = excluded.status_at_verdict,
          threshold_snapshot_json = excluded.threshold_snapshot_json,
          signal_snapshot_json = excluded.signal_snapshot_json,
          evidence_hash = excluded.evidence_hash,
-         frozen_at = excluded.frozen_at
+         frozen_at = excluded.frozen_at,
+         provenance_snapshot_json = COALESCE(excluded.provenance_snapshot_json, certification_snapshots.provenance_snapshot_json)
        WHERE certification_snapshots.status_at_verdict NOT IN ('CERTIFIED', 'CERTIFIED_WITH_OVERRIDE')`,
       [
         releaseId,
@@ -64,7 +72,8 @@ async function persistCertificationSnapshot({
         JSON.stringify(thresholdMap || {}),
         JSON.stringify(signalMap || {}),
         evidenceHash,
-        frozenAt
+        frozenAt,
+        provenanceJson
       ]
     );
   }
@@ -77,6 +86,7 @@ async function getCertificationSnapshot(releaseId) {
   if (!row) return null;
   let threshold_map = {};
   let signal_map = {};
+  let provenance_snapshot = null;
   try {
     threshold_map = JSON.parse(row.threshold_snapshot_json || "{}");
   } catch {
@@ -87,12 +97,23 @@ async function getCertificationSnapshot(releaseId) {
   } catch {
     signal_map = {};
   }
+  if (row.provenance_snapshot_json) {
+    try {
+      const parsed = JSON.parse(row.provenance_snapshot_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        provenance_snapshot = parsed;
+      }
+    } catch {
+      provenance_snapshot = null;
+    }
+  }
   return {
     release_id: row.release_id,
     workspace_id: row.workspace_id,
     status_at_verdict: row.status_at_verdict,
     threshold_map,
     signal_map,
+    provenance_snapshot,
     evidence_hash: row.evidence_hash,
     frozen_at: row.frozen_at
   };

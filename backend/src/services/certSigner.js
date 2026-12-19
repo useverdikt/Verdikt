@@ -55,7 +55,8 @@ function buildFrozenBundle({
     evidence_hash: evidenceHash || null,
     frozen_at: snapshot?.frozen_at || null,
     thresholds: snapshot?.threshold_map || {},
-    signals: snapshot?.signal_map || {}
+    signals: snapshot?.signal_map || {},
+    provenance: snapshot?.provenance_snapshot || null
   };
 }
 
@@ -276,7 +277,9 @@ async function assembleIndependentCertBundle(releaseId) {
   const verdict = parseJsonObject(intel?.verdict_json, {}) || {};
   const override = parseJsonObject(intel?.override_json, null);
   const snapshot = await getCertificationSnapshot(releaseId);
+  const storedBundle = parseJsonObject(sigRow?.bundle_json, {});
   const evidence = evidenceFromStoredBundle(sigRow, snapshot);
+  const provenance = snapshot?.provenance_snapshot || storedBundle?.provenance || null;
   const algorithm = String(sigRow.algorithm || "hmac-sha256").toLowerCase();
   const extra = algorithm === "ed25519" ? { engine_version: sigRow.engine_version || CERT_ENGINE_VERSION } : null;
   const signedPayload = buildCanonicalPayload(
@@ -324,6 +327,7 @@ async function assembleIndependentCertBundle(releaseId) {
         }
       : null,
     evidence,
+    provenance,
     chain_anchor: chainAnchor
   };
 }

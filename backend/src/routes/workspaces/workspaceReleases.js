@@ -7,6 +7,10 @@ const { countShippedWithoutCertification } = require("../../services/releaseEnvi
 const { getWorkspaceGovernanceStats } = require("../../services/governanceStats");
 const { getWorkspaceIncidentCorroboration } = require("../../services/incidentContext");
 const { isEmergencyReleaseType } = require("../../lib/emergencyReleaseType");
+const {
+  deriveAuthorProvenanceFromAuth,
+  parseReleaseAuthorProvenance
+} = require("../../lib/provenance");
 const { sendError,
   authMiddleware,
   requireNonViewer,
@@ -72,11 +76,15 @@ app.post("/api/workspaces/:workspaceId/releases", authMiddleware, requireWorkspa
       github_owner = null,
       github_repo = null,
       github_branch = null,
-      callback_url = null
+      callback_url = null,
+      author_provenance = null
     } = req.body || {};
     if (!version) return sendError(res, req, 400, "version is required");
     if (typeof ai_context !== "object" || Array.isArray(ai_context)) {
       return sendError(res, req, 400, "ai_context must be an object");
+    }
+    if (author_provenance != null && (typeof author_provenance !== "object" || Array.isArray(author_provenance))) {
+      return sendError(res, req, 400, "author_provenance must be an object");
     }
     if (!ALLOWED_RELEASE_TYPES.has(release_type)) {
       return sendError(
@@ -118,6 +126,8 @@ app.post("/api/workspaces/:workspaceId/releases", authMiddleware, requireWorkspa
         ? req.auth.apiKeyName || "agent_runtime"
         : req.auth.email || "release_owner";
 
+    const derivedAuthorProvenance = deriveAuthorProvenanceFromAuth(req.auth, author_provenance);
+
     const out = await openReleaseSession({
       workspaceId: req.params.workspaceId,
       version,
@@ -133,6 +143,7 @@ app.post("/api/workspaces/:workspaceId/releases", authMiddleware, requireWorkspa
       githubRepo: github_repo,
       githubBranch: github_branch,
       callbackUrl: normalizedCallbackUrl,
+      authorProvenance: derivedAuthorProvenance,
       auditEventType: "RELEASE_CREATED",
       auditActorType: actorType,
       auditActorName: actorName
@@ -156,6 +167,7 @@ app.post("/api/workspaces/:workspaceId/releases", authMiddleware, requireWorkspa
       collection_deadline: out.collection_deadline,
       callback_url: release.callback_url || null,
       trigger_source: triggerSource,
+      author_provenance: parseReleaseAuthorProvenance(release),
       reused: out.reused
     });
   } catch (e) {

@@ -151,3 +151,47 @@ export function evidenceQualityMeta(flag) {
 export function provenanceTierMeta(tier) {
   return PROVENANCE_TIER_META[tier] || PROVENANCE_TIER_META.unknown;
 }
+
+/** @type {Record<string, { label: string, color: string, description: string }>} */
+export const INDEPENDENCE_STATUS_META = {
+  independent: {
+    label: "Independent verifiers",
+    color: C.green,
+    description: "All recorded signals came from verifiers independent of the release author"
+  },
+  mixed: {
+    label: "Mixed provenance",
+    color: C.amber,
+    description: "Some signals were verified independently and others were self-reported or simulated"
+  },
+  self_reported: {
+    label: "Self-reported",
+    color: "#f97316",
+    description: "Signals were submitted by the same author/session or Signal Simulator"
+  },
+  unknown: {
+    label: "Unclassified",
+    color: C.dim,
+    description: "Author vs. verifier provenance has not been recorded yet"
+  }
+};
+
+/** @param {string|null|undefined} status */
+export function independenceStatusMeta(status) {
+  return INDEPENDENCE_STATUS_META[status] || INDEPENDENCE_STATUS_META.unknown;
+}
+
+/** @param {{ author_type?: string, agent_name?: string, actor_name?: string }|null|undefined} author */
+export function formatAuthorProvenanceLabel(author) {
+  if (!author || typeof author !== "object") return "Unknown author";
+  const type = String(author.author_type || "unknown").toLowerCase();
+  if (type === "agent") {
+    return author.agent_name ? `Agent (${author.agent_name})` : "Coding agent";
+  }
+  if (type === "bot") {
+    return author.actor_name ? `Bot (${author.actor_name})` : "Bot";
+  }
+  if (type === "ci") return "CI pipeline";
+  if (type === "human") return author.actor_name ? `Human (${author.actor_name})` : "Human";
+  return "Unknown author";
+}

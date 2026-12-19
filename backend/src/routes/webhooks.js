@@ -37,6 +37,11 @@ const {
   replayDuplicateSignalIngestIfPresent
 } = require("../services/signalIngestIdempotency");
 const { ackGitHubWebhookFailure } = require("../lib/githubWebhookAck");
+const {
+  deriveAuthorProvenanceFromGithubPr,
+  normalizeAuthorProvenance,
+  buildSignalProvenance
+} = require("../lib/provenance");
 
 const {
   AI_SIGNAL_DEFINITIONS,
@@ -123,7 +128,8 @@ async function openCertWindowFromGithubPr(req, res, payload, { sourceAction }) {
     prNumber,
     githubOwner: owner,
     githubRepo: repo,
-    githubBranch: branch
+    githubBranch: branch,
+    authorProvenance: deriveAuthorProvenanceFromGithubPr(payload)
   });
 
   if (out.reused) {
@@ -378,6 +384,11 @@ app.post("/api/workspaces/:workspaceId/integrations/evals", webhookRateLimit, as
     mappedSignals: mapped.signals,
     source: ingestSource,
     idempotencyKey,
+    provenance: buildSignalProvenance({
+      source: ingestSource,
+      verifierType: "signed_webhook",
+      provider: String(provider)
+    }),
     auditDetails: {
       provider: String(provider),
       ingest_mode: "workspace_webhook",
@@ -465,6 +476,11 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
         githubOwner: repo_owner,
         githubRepo: repo_name,
         githubBranch: github_branch,
+        authorProvenance: normalizeAuthorProvenance({
+          author_type: "ci",
+          actor_name: "ci_webhook",
+          source: "ci_webhook"
+        }),
         auditEventType: "RELEASE_TRIGGERED",
         auditActorName: "ci_webhook"
       });
@@ -532,6 +548,11 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
       mappedSignals: mergedSignals,
       source: ingestSource,
       idempotencyKey,
+      provenance: buildSignalProvenance({
+        source: ingestSource,
+        verifierType: "signed_webhook",
+        provider: "ci"
+      }),
       auditDetails: {
         provider: String(provider),
         ingest_mode: "ci_webhook",

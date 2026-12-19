@@ -1,6 +1,7 @@
 "use strict";
 
 const { parseRequestBody } = require("../../lib/requestValidation");
+const { buildSignalProvenance } = require("../../lib/provenance");
 const {
   signalIngestBodySchema
 } = require("../../schemas/governanceRequestSchemas");
@@ -76,7 +77,8 @@ module.exports = function registerRoutes(app) {
       signals,
       source,
       idempotencyKey,
-      validateSignal: isAllowedSignalValue
+      validateSignal: isAllowedSignalValue,
+      provenance: buildSignalProvenance({ source, auth: req.auth })
     });
     if (ingestResult.kind === "duplicate") {
       const out = ingestResult.response;
@@ -162,6 +164,11 @@ module.exports = function registerRoutes(app) {
       mappedSignals: mapped.signals,
       source: ingestSource,
       idempotencyKey,
+      provenance: buildSignalProvenance({
+        source: ingestSource,
+        auth: req.auth,
+        provider: String(provider)
+      }),
       auditDetails: {
         provider: String(provider),
         ...(mapped.mapper_meta ? { mapper_meta: mapped.mapper_meta } : {})
