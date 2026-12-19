@@ -20,6 +20,10 @@ const { isProdEnvironment } = require("../lib/releaseStatus");
 const { enqueuePostVerdictOutbox } = require("./outboundEffectOutbox");
 const { OUTBOX_MODE } = require("../config");
 const { resolvePendingEscalationsForRelease } = require("./escalationResolution");
+const {
+  parseReleaseAuthorProvenance,
+  summarizeReleaseProvenance
+} = require("../lib/provenance");
 
 const OVERRIDE_EFFECT_TYPES = Object.freeze(["outbound_webhook", "release_callback"]);
 
@@ -173,16 +177,25 @@ async function applyReleaseOverrideDbWrites(
     trace: overrideTrace
   }, tx);
 
-  const [thresholdMap, latest] = await Promise.all([
+  const [thresholdMap, latest, provenanceSignalRows] = await Promise.all([
     getThresholdMap(release.workspace_id),
-    getLatestSignalMap(release.id)
+    getLatestSignalMap(release.id),
+    tx.queryAll(
+      "SELECT id, signal_id, value, source, provenance_json, created_at FROM signals WHERE release_id = $1 ORDER BY id ASC",
+      [release.id]
+    )
   ]);
+  const provenanceSnapshot = summarizeReleaseProvenance(
+    parseReleaseAuthorProvenance(release),
+    provenanceSignalRows
+  );
   await certificationSnapshots.persistCertificationSnapshot({
     releaseId: release.id,
     workspaceId: release.workspace_id,
     thresholdMap,
     signalMap: latest,
     status: "CERTIFIED_WITH_OVERRIDE",
+    provenanceSnapshot,
     allowUpdate: true,
     tx
   });

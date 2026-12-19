@@ -60,7 +60,15 @@ server.registerTool(
       github_repo: z.string().optional().describe("GitHub repository name (production anchor)"),
       github_branch: z.string().optional().describe("PR head branch"),
       callback_url: z.string().url().optional().describe("HTTPS URL to POST verdict when ready"),
-      ai_context: z.record(z.unknown()).optional()
+      ai_context: z.record(z.unknown()).optional(),
+      author_provenance: z
+        .object({
+          author_type: z.enum(["human", "agent", "bot", "ci", "unknown"]).optional(),
+          agent_name: z.string().optional().describe("Coding agent name (e.g. cursor, claude-code, devin)"),
+          agent_model: z.string().optional().describe("Model identifier used to author the change")
+        })
+        .optional()
+        .describe("Optional author metadata recorded in the frozen certification record")
     }
   },
   async ({
@@ -73,7 +81,8 @@ server.registerTool(
     github_repo,
     github_branch,
     callback_url,
-    ai_context
+    ai_context,
+    author_provenance
   }) => {
     const sessionId = ensureSessionId({ sessionId: session_id, createIfMissing: true });
     const out = await apiRequest(
@@ -88,7 +97,8 @@ server.registerTool(
         github_repo: github_repo || null,
         github_branch: github_branch || null,
         callback_url: callback_url || null,
-        ai_context: ai_context || {}
+        ai_context: ai_context || {},
+        ...(author_provenance ? { author_provenance } : {})
       },
       requestOpts({ session_id: sessionId, createSessionIfMissing: false })
     );

@@ -12,6 +12,11 @@ const {
 const { buildGateContext } = require("./gateContext");
 const { isProdEnvironment, isCertLikeStatus, isVerdictedStatus } = require("../lib/releaseStatus");
 const { computeAndPersistRecommendation } = require("./recommendationEngine");
+const {
+  parseReleaseAuthorProvenance,
+  parseSignalProvenance,
+  summarizeReleaseProvenance
+} = require("../lib/provenance");
 
 async function loadLastSignalEvaluation(releaseId) {
   const lastEvalRow = await queryOne(
@@ -82,7 +87,7 @@ async function buildReleaseSummary(release) {
   const [signalRows, last_signal_evaluation, outcome_alignment, integration_pull, connectedIntegrations] =
     await Promise.all([
       queryAll(
-        "SELECT id, signal_id, value, source, created_at FROM signals WHERE release_id = $1 ORDER BY id DESC",
+        "SELECT id, signal_id, value, source, provenance_json, created_at FROM signals WHERE release_id = $1 ORDER BY id DESC",
         [releaseId]
       ),
       loadLastSignalEvaluation(releaseId),
@@ -91,14 +96,19 @@ async function buildReleaseSummary(release) {
       queryAll("SELECT source_id FROM signal_integrations WHERE workspace_id = $1", [release.workspace_id])
     ]);
 
+  const authorProvenance = parseReleaseAuthorProvenance(release);
+  const provenance = summarizeReleaseProvenance(authorProvenance, signalRows);
+
   return {
     release: {
       ...release,
       ai_context: JSON.parse(release.ai_context_json || "{}"),
+      author_provenance: authorProvenance,
       evidence_quality: release.evidence_quality ?? null,
       evidence_summary: release.evidence_summary_json ? JSON.parse(release.evidence_summary_json) : null
     },
-    signals: signalRows,
+    signals: signalRows.map((row) => ({ ...row, provenance: parseSignalProvenance(row) })),
+    provenance,
     connected_integrations: connectedIntegrations.map((r) => r.source_id),
     integration_pull,
     last_signal_evaluation,
@@ -122,7 +132,7 @@ async function buildReleaseDetail(release) {
     connectedIntegrations
   ] = await Promise.all([
     queryAll(
-      "SELECT id, signal_id, value, source, created_at FROM signals WHERE release_id = $1 ORDER BY id DESC",
+      "SELECT id, signal_id, value, source, provenance_json, created_at FROM signals WHERE release_id = $1 ORDER BY id DESC",
       [releaseId]
     ),
     queryOne("SELECT * FROM overrides WHERE release_id = $1", [releaseId]),
@@ -154,16 +164,21 @@ async function buildReleaseDetail(release) {
     }
   }
 
-  const { certification } = await buildGateContext(release, intelligenceOut);
+  const { certification, snapshot } = await buildGateContext(release, intelligenceOut);
+  const authorProvenance = parseReleaseAuthorProvenance(releaseOut);
+  const provenance =
+    snapshot?.provenance_snapshot || summarizeReleaseProvenance(authorProvenance, signalRows);
 
   return {
     release: {
       ...releaseOut,
       ai_context: JSON.parse(releaseOut.ai_context_json || "{}"),
+      author_provenance: authorProvenance,
       evidence_quality,
       evidence_summary
     },
-    signals: signalRows,
+    signals: signalRows.map((row) => ({ ...row, provenance: parseSignalProvenance(row) })),
+    provenance,
     deltas,
     connected_integrations: connectedIntegrations.map((r) => r.source_id),
     integration_pull,

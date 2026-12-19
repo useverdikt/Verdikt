@@ -8,6 +8,7 @@ const { getCertSignaturePublic } = require("./certSigner");
 const { getThresholdMap } = require("./workspaceConfig");
 const { getLatestSignalMap } = require("./verdictEngine");
 const { listWorkspaceDefinitions } = require("./signalDefinitions");
+const { sanitizeProvenanceForPublic } = require("../lib/provenance");
 
 const VERDICT_STATUSES = new Set(["CERTIFIED", "CERTIFIED_WITH_OVERRIDE", "UNCERTIFIED", "CERTIFICATION_REVOKED"]);
 
@@ -303,6 +304,7 @@ async function assemblePublicCertRecord(release, policy, slug) {
       : null,
     frozen_at: snapshot?.frozen_at || null,
     evidence_hash: snapshot?.evidence_hash || null,
+    provenance: sanitizeProvenanceForPublic(snapshot?.provenance_snapshot || null),
     signal_groups: showSignalDetail ? await buildSignalGroups(release.workspace_id, release.id, thresholdMap, latest, definitions) : null
   };
 

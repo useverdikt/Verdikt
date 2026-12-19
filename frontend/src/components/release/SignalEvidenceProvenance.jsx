@@ -3,8 +3,10 @@ import { C } from "../../theme/tokens.js";
 import {
   classifySignalSource,
   evidenceQualityMeta,
+  formatAuthorProvenanceLabel,
   formatSourceLabel,
   getEvidenceSummaryLine,
+  independenceStatusMeta,
   latestSignalRowMap,
   provenanceTierMeta
 } from "../../lib/signalProvenance.js";
@@ -95,18 +97,48 @@ export function SignalSourceBadge({ source, compact = false }) {
 }
 
 /**
- * Evidence block: summary line + optional quality flag (certified releases).
+ * Evidence block: summary line + optional quality flag + author vs. verifier provenance pill.
  */
 export function SignalEvidenceBlock({ release, showFlag = true, compact = false }) {
   const line = getEvidenceSummaryLine(release);
   const flag = release?.evidenceQuality;
-  if (!line && !flag) return null;
+  const provSummary = release?.provenance?.summary;
+  const author = release?.provenance?.author || release?.authorProvenance;
+  const showProvenance =
+    provSummary && provSummary.total_signals > 0 && provSummary.independence_status && provSummary.independence_status !== "unknown";
+  if (!line && !flag && !showProvenance) return null;
+
+  const indMeta = showProvenance ? independenceStatusMeta(provSummary.independence_status) : null;
 
   return (
     <div style={{ marginBottom: compact ? 10 : 14 }}>
-      {showFlag && flag ? (
-        <div style={{ marginBottom: line ? 8 : 0 }}>
-          <EvidenceQualityFlag flag={flag} compact={compact} />
+      {(showFlag && flag) || showProvenance ? (
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, marginBottom: line ? 8 : 0 }}>
+          {showFlag && flag ? <EvidenceQualityFlag flag={flag} compact={compact} /> : null}
+          {showProvenance && indMeta ? (
+            <span
+              title={`${indMeta.description}${author ? ` · Author: ${formatAuthorProvenanceLabel(author)}` : ""}`}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                fontFamily: C.mono,
+                fontSize: compact ? 9 : 10,
+                fontWeight: 700,
+                letterSpacing: "0.05em",
+                textTransform: "uppercase",
+                color: indMeta.color,
+                background: `${indMeta.color}14`,
+                border: `1px solid ${indMeta.color}35`,
+                borderRadius: 4,
+                padding: compact ? "1px 6px" : "2px 8px"
+              }}
+            >
+              {indMeta.label}
+              {author?.author_type && author.author_type !== "unknown"
+                ? ` · ${formatAuthorProvenanceLabel(author)}`
+                : ""}
+            </span>
+          ) : null}
         </div>
       ) : null}
       {line ? <EvidenceSummaryLine release={release} style={{ marginBottom: 0 }} /> : null}

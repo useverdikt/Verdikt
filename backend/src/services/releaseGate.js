@@ -21,6 +21,11 @@ const {
   isCertifiedSnapshotMissing,
   attachSnapshotMeta
 } = require("./gateContext");
+const { queryAll } = require("../database");
+const {
+  parseReleaseAuthorProvenance,
+  summarizeReleaseProvenance
+} = require("../lib/provenance");
 
 async function resolveGateFailedSignals({
   intelligence,
@@ -130,7 +135,7 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
     });
   }
 
-  const [failedSignals, missingRequiredSignals] = await Promise.all([
+  const [failedSignals, missingRequiredSignals, liveProvenanceRows] = await Promise.all([
     resolveGateFailedSignals({
       intelligence,
       release,
@@ -144,8 +149,26 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
       latest,
       release,
       thresholdMap
-    )
+    ),
+    snapshot?.provenance_snapshot
+      ? Promise.resolve(null)
+      : queryAll(
+          "SELECT id, signal_id, value, source, provenance_json, created_at FROM signals WHERE release_id = $1 ORDER BY id ASC",
+          [releaseId]
+        )
   ]);
+  const fullProvenance =
+    snapshot?.provenance_snapshot ||
+    summarizeReleaseProvenance(parseReleaseAuthorProvenance(release), liveProvenanceRows || []);
+  const gateProvenanceSummary = {
+    author_type: fullProvenance.author.author_type,
+    agent_name: fullProvenance.author.agent_name || null,
+    independence_status: fullProvenance.summary.independence_status,
+    independent_signals: fullProvenance.summary.independent_signals,
+    verified_external_signals: fullProvenance.summary.verified_external_signals,
+    self_reported_signals: fullProvenance.summary.self_reported_signals,
+    total_signals: fullProvenance.summary.total_signals
+  };
   const blockingSignals = failedSignals.map((f) => f.signal_id).filter(Boolean);
   const collectionAgeMs = computeCollectionAgeMs(release);
   const prodLocked = release.status === "UNCERTIFIED" && isProdEnvironment(release.environment);
@@ -259,6 +282,7 @@ async function buildReleaseGateResponse(release, { mode: modeOverride, auth, ski
     calibration,
     remediation_debt: remediationDebt,
     snapshot_pending: snapshotMissing,
+    provenance: gateProvenanceSummary,
     gate: {
       allowed: gateAllowed,
       reason: gateReason,
