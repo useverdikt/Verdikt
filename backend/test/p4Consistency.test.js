@@ -108,7 +108,13 @@ describe("shared config dual exports", async () => {
   it("exposes threshold helpers from both import and require", () => {
     assert.equal(typeof esm.getDefaultThresholdSeedRows, "function");
     assert.equal(typeof cjs.getDefaultThresholdSeedRows, "function");
+    assert.deepEqual(esm.getSecuritySignalIds(), cjs.getSecuritySignalIds());
+    assert.ok(cjs.getSecuritySignalIds().includes("security_critical"));
     assert.deepEqual(esm.valueToThresholdBounds("smoke", 100), cjs.valueToThresholdBounds("smoke", 100));
+    assert.deepEqual(
+      esm.valueToThresholdBounds("security_critical", 0),
+      cjs.valueToThresholdBounds("security_critical", 0)
+    );
     assert.equal(fs.existsSync(path.join(sharedDir, "config.mjs")), true);
     assert.equal(fs.existsSync(path.join(sharedDir, "config.cjs")), true);
     assert.equal(fs.existsSync(path.join(sharedDir, "config.js")), false);

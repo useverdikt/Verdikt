@@ -15,6 +15,7 @@ describe("evidenceQuality", () => {
     assert.equal(classifySignalSource("simulator:datadog"), "simulator");
     assert.equal(classifySignalSource("agent"), "programmatic");
     assert.equal(classifySignalSource("ci"), "programmatic");
+    assert.equal(classifySignalSource("integration:sarif"), "programmatic");
     assert.equal(classifySignalSource("manual"), "manual");
     assert.equal(classifySignalSource(null), "manual");
   });

@@ -168,6 +168,8 @@ export function groupLibraryByCategory(library) {
 
 export const LIBRARY_CATEGORY_LABELS = {
   ai_quality: "AI quality",
+  security: "Security",
+  contracts: "API & Schema Contracts",
   delivery: "Delivery reliability",
   performance: "Performance",
   reliability: "Reliability",

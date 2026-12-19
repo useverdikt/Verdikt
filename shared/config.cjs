@@ -49,6 +49,10 @@ function getAiSignalIds() {
   return [...raw.aiSignalIds];
 }
 
+function getSecuritySignalIds() {
+  return [...(raw.securitySignalIds || [])];
+}
+
 function getSignalThresholdDirection(signalId) {
   const id = String(signalId || "");
   if (raw.signalThresholdDirections && raw.signalThresholdDirections[id]) {
@@ -104,6 +108,7 @@ module.exports = Object.assign(
     getDefaultThresholds,
     getDefaultThresholdSeedRows,
     getAiSignalIds,
+    getSecuritySignalIds,
     getSignalThresholdDirection,
     valueToThresholdBounds,
     normalizeThresholdBounds,

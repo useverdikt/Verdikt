@@ -16,6 +16,7 @@ export const isEmergencyReleaseType = cjs.isEmergencyReleaseType;
 export const getDefaultThresholds = cjs.getDefaultThresholds;
 export const getDefaultThresholdSeedRows = cjs.getDefaultThresholdSeedRows;
 export const getAiSignalIds = cjs.getAiSignalIds;
+export const getSecuritySignalIds = cjs.getSecuritySignalIds;
 export const getSignalThresholdDirection = cjs.getSignalThresholdDirection;
 export const valueToThresholdBounds = cjs.valueToThresholdBounds;
 export const normalizeThresholdBounds = cjs.normalizeThresholdBounds;

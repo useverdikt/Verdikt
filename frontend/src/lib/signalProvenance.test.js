@@ -10,6 +10,7 @@ describe("signalProvenance", () => {
     expect(classifySignalSource("pulled:braintrust")).toBe("integration");
     expect(classifySignalSource("simulator:manual_qa")).toBe("simulator");
     expect(classifySignalSource("agent")).toBe("programmatic");
+    expect(classifySignalSource("integration:sarif")).toBe("programmatic");
   });
 
   it("builds evidence summary line from signal rows", () => {

@@ -4,7 +4,7 @@ const { queryOne } = require("../database");
 const config = require("../config");
 const { authMiddleware } = require("../middleware/auth");
 
-const { AI_SIGNAL_DEFINITIONS, ALLOW_PUBLIC_REGISTRATION } = config;
+const { AI_SIGNAL_DEFINITIONS, SECURITY_SIGNAL_DEFINITIONS, ALLOW_PUBLIC_REGISTRATION } = config;
 
 module.exports = function registerHealthRoutes(app) {
   app.get("/health", (_req, res) => {
@@ -35,6 +35,9 @@ module.exports = function registerHealthRoutes(app) {
   });
 
   app.get("/api/signal-definitions", authMiddleware, (_req, res) => {
-    return res.json({ ai_signals: AI_SIGNAL_DEFINITIONS });
+    return res.json({
+      ai_signals: AI_SIGNAL_DEFINITIONS,
+      security_signals: SECURITY_SIGNAL_DEFINITIONS
+    });
   });
 };
