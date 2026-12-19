@@ -42,6 +42,7 @@ const {
   normalizeAuthorProvenance,
   buildSignalProvenance
 } = require("../lib/provenance");
+const { validateSignalEvidence } = require("../lib/evidenceValidity");
 const {
   buildReleaseRiskProfile,
   parseReleaseRiskProfile,
@@ -360,6 +361,13 @@ app.post("/api/workspaces/:workspaceId/integrations/evals", webhookRateLimit, as
     });
   }
   const mapped = mapIntegrationSignals(provider, payload);
+  const evalValidity = validateSignalEvidence({ release, body: req.body, mapperResult: mapped });
+  if (!evalValidity.ok) {
+    return sendError(res, req, evalValidity.statusCode, evalValidity.code, {
+      message: evalValidity.message,
+      details: evalValidity.details
+    });
+  }
   const mappedSignalIds = Object.keys(mapped.signals);
   const ingestSource = typeof source === "string" && source.trim() ? source.trim() : `integration:${String(provider)}`;
   const idempotencyKey = resolveIntegrationIdempotencyKey(req, [
@@ -406,7 +414,8 @@ app.post("/api/workspaces/:workspaceId/integrations/evals", webhookRateLimit, as
     provenance: buildSignalProvenance({
       source: ingestSource,
       verifierType: "signed_webhook",
-      provider: String(provider)
+      provider: String(provider),
+      validityMeta: evalValidity.validityMeta
     }),
     auditDetails: {
       provider: String(provider),
@@ -555,8 +564,20 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
       ...(dependency_audit !== undefined ? { dependency_audit } : {}),
       ...(api_diff !== undefined ? { api_diff } : {})
     });
-    const mergedSignals = { ...structuredMapped.signals, ...ciMapped.signals };
+    const combinedInvalid = structuredMapped.invalid ? structuredMapped : ciMapped.invalid ? ciMapped : null;
     const mapperMeta = structuredMapped.mapper_meta || ciMapped.mapper_meta || null;
+    const ciValidity = validateSignalEvidence({
+      release,
+      body: req.body,
+      mapperResult: combinedInvalid || { mapper_meta: mapperMeta }
+    });
+    if (!ciValidity.ok) {
+      return sendError(res, req, ciValidity.statusCode, ciValidity.code, {
+        message: ciValidity.message,
+        details: ciValidity.details
+      });
+    }
+    const mergedSignals = { ...structuredMapped.signals, ...ciMapped.signals };
     const mappedSignalIds = Object.keys(mergedSignals);
     const ingestSource = typeof source === "string" && source.trim() ? source.trim() : "ci_webhook";
     const idempotencyKey = resolveIntegrationIdempotencyKey(req, [
@@ -605,7 +626,8 @@ app.post("/api/workspaces/:workspaceId/integrations/ci", webhookRateLimit, async
       provenance: buildSignalProvenance({
         source: ingestSource,
         verifierType: "signed_webhook",
-        provider: "ci"
+        provider: "ci",
+        validityMeta: ciValidity.validityMeta
       }),
       auditDetails: {
         provider: String(provider),

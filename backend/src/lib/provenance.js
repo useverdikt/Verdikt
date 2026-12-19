@@ -170,7 +170,13 @@ function parseReleaseAuthorProvenance(releaseRow) {
 /**
  * Build verifier provenance for an incoming signal write.
  */
-function buildSignalProvenance({ source = null, auth = null, verifierType = null, provider = null } = {}) {
+function buildSignalProvenance({
+  source = null,
+  auth = null,
+  verifierType = null,
+  provider = null,
+  validityMeta = null
+} = {}) {
   const srcStr = cleanStr(source, 120) || "manual";
   const lowerSrc = srcStr.toLowerCase();
   const evidence_tier = classifySignalSource(srcStr);
@@ -212,6 +218,12 @@ function buildSignalProvenance({ source = null, auth = null, verifierType = null
     actor_name = srcStr;
   }
 
+  const validity = validityMeta && typeof validityMeta === "object" ? validityMeta : {};
+  const suppressedResults =
+    Number.isInteger(validity.suppressed_results) && validity.suppressed_results > 0
+      ? validity.suppressed_results
+      : null;
+
   return {
     verifier_type: resolvedVerifier,
     evidence_tier,
@@ -221,13 +233,24 @@ function buildSignalProvenance({ source = null, auth = null, verifierType = null
     api_key_id,
     agent_session_id,
     provider: cleanStr(provider, 80),
-    source: srcStr
+    source: srcStr,
+    ...(cleanStr(validity.evaluated_commit_sha, 64)
+      ? { evaluated_commit_sha: cleanStr(validity.evaluated_commit_sha, 64) }
+      : {}),
+    ...(cleanStr(validity.evaluated_at, 64)
+      ? { evaluated_at: cleanStr(validity.evaluated_at, 64) }
+      : {}),
+    ...(suppressedResults != null ? { suppressed_results: suppressedResults } : {})
   };
 }
 
 function parseSignalProvenance(signalRow) {
   const parsed = parseJsonSafe(signalRow?.provenance_json);
   if (parsed) {
+    const suppressed =
+      Number.isInteger(parsed.suppressed_results) && parsed.suppressed_results > 0
+        ? parsed.suppressed_results
+        : null;
     return {
       verifier_type: normalizeVerifierType(parsed.verifier_type, "unknown"),
       evidence_tier: parsed.evidence_tier || classifySignalSource(signalRow?.source),
@@ -237,7 +260,14 @@ function parseSignalProvenance(signalRow) {
       api_key_id: cleanStr(parsed.api_key_id, 160),
       agent_session_id: cleanStr(parsed.agent_session_id, 120),
       provider: cleanStr(parsed.provider, 80),
-      source: cleanStr(parsed.source ?? signalRow?.source, 120) || "manual"
+      source: cleanStr(parsed.source ?? signalRow?.source, 120) || "manual",
+      ...(cleanStr(parsed.evaluated_commit_sha, 64)
+        ? { evaluated_commit_sha: cleanStr(parsed.evaluated_commit_sha, 64) }
+        : {}),
+      ...(cleanStr(parsed.evaluated_at, 64)
+        ? { evaluated_at: cleanStr(parsed.evaluated_at, 64) }
+        : {}),
+      ...(suppressed != null ? { suppressed_results: suppressed } : {})
     };
   }
   return buildSignalProvenance({ source: signalRow?.source || "manual" });
@@ -377,7 +407,11 @@ function sanitizeProvenanceForPublic(provenance) {
       evidence_tier: v?.evidence_tier || "unknown",
       provider: v?.provider || null,
       self_reported: Boolean(v?.self_reported),
-      independent: Boolean(v?.independent)
+      independent: Boolean(v?.independent),
+      ...(v?.evaluated_at ? { evaluated_at: v.evaluated_at } : {}),
+      ...(Number.isInteger(v?.suppressed_results) && v.suppressed_results > 0
+        ? { suppressed_results: v.suppressed_results }
+        : {})
     };
   }
   return {

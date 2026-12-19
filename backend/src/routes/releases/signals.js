@@ -2,6 +2,7 @@
 
 const { parseRequestBody } = require("../../lib/requestValidation");
 const { buildSignalProvenance } = require("../../lib/provenance");
+const { validateSignalEvidence } = require("../../lib/evidenceValidity");
 const {
   signalIngestBodySchema
 } = require("../../schemas/governanceRequestSchemas");
@@ -72,13 +73,21 @@ module.exports = function registerRoutes(app) {
       });
     }
 
+    const validity = validateSignalEvidence({ release, body: req.body });
+    if (!validity.ok) {
+      return sendError(res, req, validity.statusCode, validity.code, {
+        message: validity.message,
+        details: validity.details
+      });
+    }
+
     const ingestResult = await ingestReleaseSignals({
       release,
       signals,
       source,
       idempotencyKey,
       validateSignal: isAllowedSignalValue,
-      provenance: buildSignalProvenance({ source, auth: req.auth })
+      provenance: buildSignalProvenance({ source, auth: req.auth, validityMeta: validity.validityMeta })
     });
     if (ingestResult.kind === "duplicate") {
       const out = ingestResult.response;
@@ -121,7 +130,15 @@ module.exports = function registerRoutes(app) {
 
   app.post("/api/releases/:releaseId/signals/integrations", authMiddleware, requireReleaseAccess, requireNonViewer, signalIngestRateLimit, async (req, res) => {
     const { provider = "generic", payload = {}, source } = req.body || {};
+    const release = req.releaseRow;
     const mapped = mapIntegrationSignals(provider, payload);
+    const validity = validateSignalEvidence({ release, body: req.body, mapperResult: mapped });
+    if (!validity.ok) {
+      return sendError(res, req, validity.statusCode, validity.code, {
+        message: validity.message,
+        details: validity.details
+      });
+    }
     if (!Object.keys(mapped.signals).length) {
       return sendError(res, req, 400, "no supported numeric signals found in payload", {
         details: {
@@ -132,7 +149,6 @@ module.exports = function registerRoutes(app) {
         }
       });
     }
-    const release = req.releaseRow;
     const ingestSource = typeof source === "string" && source.trim() ? source.trim() : `integration:${String(provider)}`;
     const idempotencyKey = resolveIntegrationIdempotencyKey(req);
     if (idempotencyKey) {
@@ -167,7 +183,8 @@ module.exports = function registerRoutes(app) {
       provenance: buildSignalProvenance({
         source: ingestSource,
         auth: req.auth,
-        provider: String(provider)
+        provider: String(provider),
+        validityMeta: validity.validityMeta
       }),
       auditDetails: {
         provider: String(provider),
