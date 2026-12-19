@@ -119,6 +119,16 @@ async function computeVerdict(
 function mapIntegrationSignals(provider, payload) {
   const out = {};
   const structured = mapSecurityContractPayload(provider, payload);
+  if (structured?.invalid) {
+    return {
+      provider,
+      signals: {},
+      invalid: true,
+      error: structured.error || "incomplete_scan",
+      reason: structured.reason || "Scanner reported incomplete or failed execution.",
+      mapper_meta: structured.meta || null
+    };
+  }
   if (structured?.signals) {
     for (const [signalId, value] of Object.entries(structured.signals)) {
       if (isAllowedSignalValue(signalId, value)) out[signalId] = value;

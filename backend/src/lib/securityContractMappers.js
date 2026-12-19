@@ -163,17 +163,56 @@ function mapSarifPayload(payload, { explicit = false } = {}) {
   }
   if (!explicit && !isLikelySarif(doc)) return null;
 
+  if (doc.runs.length === 0) {
+    return {
+      signals: {},
+      invalid: true,
+      error: "incomplete_scan",
+      reason: "SARIF report contains zero runs; refusing to treat empty scan as clean evidence.",
+      meta: {
+        format: "sarif",
+        tool_names: [],
+        failed_runs: 0,
+        total_results: 0,
+        active_results: 0,
+        suppressed_results: 0
+      }
+    };
+  }
+
   let critical = 0;
   let high = 0;
   let totalResults = 0;
   let activeResults = 0;
   let suppressedResults = 0;
+  let failedRuns = 0;
   const toolNames = new Set();
+  const revisionIds = new Set();
+  let evaluatedAt = null;
 
   for (const run of doc.runs) {
     if (!run || typeof run !== "object") continue;
     const toolName = String(run?.tool?.driver?.name || "").trim();
     if (toolName) toolNames.add(toolName);
+
+    const vcpList = Array.isArray(run.versionControlProvenance) ? run.versionControlProvenance : [];
+    for (const vcp of vcpList) {
+      const rev = typeof vcp?.revisionId === "string" ? vcp.revisionId.trim() : "";
+      if (rev) revisionIds.add(rev);
+    }
+
+    const invocations = Array.isArray(run.invocations) ? run.invocations : [];
+    for (const inv of invocations) {
+      if (!inv || typeof inv !== "object") continue;
+      if (inv.executionSuccessful === false) {
+        failedRuns += 1;
+      }
+      const ts =
+        (typeof inv.endTimeUtc === "string" && inv.endTimeUtc.trim()) ||
+        (typeof inv.startTimeUtc === "string" && inv.startTimeUtc.trim()) ||
+        null;
+      if (ts && !evaluatedAt) evaluatedAt = ts;
+    }
 
     const { byId, byIndex } = buildSarifRuleLookup(run);
     const results = Array.isArray(run.results) ? run.results : [];
@@ -201,6 +240,25 @@ function mapSarifPayload(payload, { explicit = false } = {}) {
     }
   }
 
+  if (failedRuns > 0) {
+    return {
+      signals: {},
+      invalid: true,
+      error: "incomplete_scan",
+      reason: "SARIF scan reported executionSuccessful=false; refusing to treat incomplete scan as clean evidence.",
+      meta: {
+        format: "sarif",
+        tool_names: [...toolNames],
+        failed_runs: failedRuns,
+        total_results: totalResults,
+        active_results: activeResults,
+        suppressed_results: suppressedResults,
+        ...(revisionIds.size ? { revision_ids: [...revisionIds] } : {}),
+        ...(evaluatedAt ? { evaluated_at: evaluatedAt } : {})
+      }
+    };
+  }
+
   return {
     signals: {
       security_critical: critical,
@@ -211,7 +269,9 @@ function mapSarifPayload(payload, { explicit = false } = {}) {
       tool_names: [...toolNames],
       total_results: totalResults,
       active_results: activeResults,
-      suppressed_results: suppressedResults
+      suppressed_results: suppressedResults,
+      ...(revisionIds.size ? { revision_ids: [...revisionIds] } : {}),
+      ...(evaluatedAt ? { evaluated_at: evaluatedAt } : {})
     }
   };
 }
@@ -480,6 +540,15 @@ function mapApiContractDiffPayload(payload, { explicit = false } = {}) {
  * @param {unknown} payload
  * @returns {{ signals: Record<string, number>, meta: Record<string, unknown> } | null}
  */
+function hasIncompleteScannerStatus(doc) {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return false;
+  if (doc.ok === false || doc.incomplete === true || doc.executionSuccessful === false) return true;
+  if (typeof doc.error === "string" && doc.error.trim()) return true;
+  if (doc.error && typeof doc.error === "object") return true;
+  const st = typeof doc.status === "string" ? doc.status.trim().toLowerCase() : "";
+  return st === "failed" || st === "error" || st === "incomplete" || st === "aborted" || st === "timeout";
+}
+
 function mapSecurityContractPayload(provider, payload) {
   const norm = normalizeProvider(provider);
 
@@ -487,9 +556,29 @@ function mapSecurityContractPayload(provider, payload) {
     return mapSarifPayload(payload, { explicit: true });
   }
   if (DEPENDENCY_AUDIT_PROVIDERS.has(norm)) {
+    const depDoc = payload?.dependency_audit && typeof payload.dependency_audit === "object" ? payload.dependency_audit : payload;
+    if (hasIncompleteScannerStatus(depDoc)) {
+      return {
+        signals: {},
+        invalid: true,
+        error: "incomplete_scan",
+        reason: "Dependency audit payload reported failed or incomplete execution; refusing to treat as clean evidence.",
+        meta: { format: "dependency_audit" }
+      };
+    }
     return mapDependencyAuditPayload(payload, { explicit: true });
   }
   if (API_DIFF_PROVIDERS.has(norm)) {
+    const apiDoc = payload?.api_diff && typeof payload.api_diff === "object" ? payload.api_diff : payload;
+    if (hasIncompleteScannerStatus(apiDoc)) {
+      return {
+        signals: {},
+        invalid: true,
+        error: "incomplete_scan",
+        reason: "API contract diff payload reported failed or incomplete execution; refusing to treat as clean evidence.",
+        meta: { format: "api_diff" }
+      };
+    }
     return mapApiContractDiffPayload(payload, { explicit: true });
   }
 
@@ -497,18 +586,34 @@ function mapSecurityContractPayload(provider, payload) {
   if (payload && typeof payload === "object" && !Array.isArray(payload)) {
     const mergedSignals = {};
     const formats = [];
+    const revisionIds = new Set();
+    let suppressedResults = 0;
+    let evaluatedAt = null;
 
     const sarifSource = payload.sarif && typeof payload.sarif === "object" ? payload.sarif : payload;
     const sarif = mapSarifPayload(sarifSource, { explicit: Boolean(payload.sarif) });
+    if (sarif?.invalid) return sarif;
     if (sarif) {
       Object.assign(mergedSignals, sarif.signals);
       formats.push(sarif.meta.format);
+      if (sarif.meta.suppressed_results > 0) suppressedResults += sarif.meta.suppressed_results;
+      for (const r of sarif.meta.revision_ids || []) revisionIds.add(r);
+      if (sarif.meta.evaluated_at && !evaluatedAt) evaluatedAt = sarif.meta.evaluated_at;
     }
 
     const depSource =
       payload.dependency_audit && typeof payload.dependency_audit === "object"
         ? payload.dependency_audit
         : payload;
+    if (payload.dependency_audit && hasIncompleteScannerStatus(depSource)) {
+      return {
+        signals: {},
+        invalid: true,
+        error: "incomplete_scan",
+        reason: "Dependency audit payload reported failed or incomplete execution; refusing to treat as clean evidence.",
+        meta: { format: "dependency_audit" }
+      };
+    }
     const dep = mapDependencyAuditPayload(depSource, { explicit: Boolean(payload.dependency_audit) });
     if (dep) {
       Object.assign(mergedSignals, dep.signals);
@@ -517,6 +622,15 @@ function mapSecurityContractPayload(provider, payload) {
 
     const apiSource =
       payload.api_diff != null ? payload.api_diff : payload;
+    if (payload.api_diff && hasIncompleteScannerStatus(apiSource)) {
+      return {
+        signals: {},
+        invalid: true,
+        error: "incomplete_scan",
+        reason: "API contract diff payload reported failed or incomplete execution; refusing to treat as clean evidence.",
+        meta: { format: "api_diff" }
+      };
+    }
     const api = mapApiContractDiffPayload(apiSource, { explicit: payload.api_diff != null });
     if (api) {
       Object.assign(mergedSignals, api.signals);
@@ -528,7 +642,10 @@ function mapSecurityContractPayload(provider, payload) {
         signals: mergedSignals,
         meta: {
           format: formats.length === 1 ? formats[0] : "multi",
-          formats
+          formats,
+          ...(suppressedResults > 0 ? { suppressed_results: suppressedResults } : {}),
+          ...(revisionIds.size ? { revision_ids: [...revisionIds] } : {}),
+          ...(evaluatedAt ? { evaluated_at: evaluatedAt } : {})
         }
       };
     }
