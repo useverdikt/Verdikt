@@ -148,7 +148,7 @@ async function analyzeWorkspaceProductionAlignments(workspaceId, opts = {}) {
 
   for (const row of alignmentRows) {
     const postRows = await dbQueryAll(
-      "SELECT signal_name, value FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
+      "SELECT signal_name, value, source, metadata_json FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
       [row.release_id]
     );
     if (postRows.length === 0) {
@@ -156,7 +156,13 @@ async function analyzeWorkspaceProductionAlignments(workspaceId, opts = {}) {
       continue;
     }
 
-    const postMap = aggregateProductionObservations(postRows);
+    const window = await dbQueryOne(
+      "SELECT monitoring_start FROM vcs_monitoring_windows WHERE release_id = $1",
+      [row.release_id]
+    );
+    const postMap = aggregateProductionObservations(postRows, {
+      monitoringStart: window?.monitoring_start || null
+    });
     const { outcome: nextOutcome } = deriveActualOutcome(postMap);
     const recommendedVerdict = await resolveRecommendedVerdict(row.release_id, row.recommended_verdict, dbQueryOne);
     const nextAlignment = deriveAlignment(recommendedVerdict, nextOutcome);
@@ -268,7 +274,7 @@ async function recomputeWorkspaceProductionAlignments(workspaceId, opts = {}) {
 
     for (const row of priorAlignments) {
       const postRows = await tx.queryAll(
-        "SELECT signal_name, value FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
+        "SELECT signal_name, value, source FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
         [row.release_id]
       );
       if (postRows.length === 0) {

@@ -34,7 +34,7 @@ const {
   computeProductionAdjustment,
   getWorkspaceProductionHealth
 } = require("../src/services/productionFeedback");
-const { scanWindow } = require("../src/services/vcsMonitor");
+const { scanWindow, refreshMonitoringWindowForProd } = require("../src/services/vcsMonitor");
 const { verifyAuditIntegrity } = require("../src/services/auditIntegrity");
 const {
   analyzeWorkspaceProductionAlignments,
@@ -86,6 +86,24 @@ async function createVerdictedRelease(agent, ws, { version, accuracy = 95, minAc
   return releaseId;
 }
 
+async function productionIngestBody(releaseId, signals, extra = {}) {
+  const rel = await queryOne("SELECT commit_sha, verdict_issued_at FROM releases WHERE id = $1", [releaseId]);
+  const units = {};
+  for (const name of Object.keys(signals)) {
+    if (name === "error_rate" || name === "errorRate") units[name] = "percent";
+    else if (name === "p95latency" || name === "p95") units[name] = "ms";
+    else units[name] = "score_0_100";
+  }
+  const verdictMs = Date.parse(rel.verdict_issued_at || "") || Date.now();
+  return {
+    commit_sha: rel.commit_sha,
+    observed_at: new Date(Math.max(Date.now(), verdictMs)).toISOString(),
+    signals,
+    units,
+    ...extra
+  };
+}
+
 describe("deriveActualOutcome & observation aggregation (unit)", () => {
   it("never classifies vcs_healthy or zero VCS counts as HEALTHY", () => {
     assert.equal(deriveActualOutcome({ vcs_healthy: 1 }).outcome, "UNKNOWN");
@@ -134,27 +152,83 @@ describe("deriveActualOutcome & observation aggregation (unit)", () => {
 
   it("aggregates breach criteria using worst-observed value so later readings cannot erase a breach", () => {
     const aggHigh = aggregateProductionObservations([
-      { signal_name: "error_rate", value: 6.5 },
-      { signal_name: "error_rate", value: 0.1 }
+      { signal_name: "error_rate", value: 6.5, source: "api_human" },
+      { signal_name: "errorRate", value: 0.1, source: "api_human" }
     ]);
     assert.equal(aggHigh.error_rate, 6.5);
     assert.equal(deriveActualOutcome(aggHigh).outcome, "INCIDENT");
 
     const aggLow = aggregateProductionObservations([
-      { signal_name: "accuracy", value: 64 },
-      { signal_name: "accuracy", value: 95 }
+      { signal_name: "accuracy", value: 64, source: "api_human" },
+      { signal_name: "accuracy", value: 95, source: "api_human" }
     ]);
     assert.equal(aggLow.accuracy, 64);
     assert.equal(deriveActualOutcome(aggLow).outcome, "INCIDENT");
 
     // Transient investigating state uses latest valid value so closed-unmerged PR clears.
-    const aggInvestigatingCleared = aggregateProductionObservations([
-      { signal_name: "accuracy", value: 94 },
-      { signal_name: "vcs_investigating_prs", value: 1 },
-      { signal_name: "vcs_investigating_prs", value: 0 }
-    ]);
+    const windowStart = "2026-12-20T12:00:00.000Z";
+    const investigatingMeta = JSON.stringify({ monitoring_start: windowStart });
+    const aggInvestigatingCleared = aggregateProductionObservations(
+      [
+        { signal_name: "accuracy", value: 94, source: "api_human" },
+        { signal_name: "vcs_investigating_prs", value: 1, source: "vcs_inference", metadata_json: investigatingMeta },
+        { signal_name: "vcs_investigating_prs", value: 0, source: "vcs_inference", metadata_json: investigatingMeta }
+      ],
+      { monitoringStart: windowStart }
+    );
     assert.equal(aggInvestigatingCleared.vcs_investigating_prs, 0);
     assert.equal(deriveActualOutcome(aggInvestigatingCleared).outcome, "HEALTHY");
+
+    const callerVcsIgnored = aggregateProductionObservations([
+      { signal_name: "accuracy", value: 94, source: "api_human" },
+      { signal_name: "vcs_reverts", value: 1, source: "api_human" }
+    ]);
+    assert.equal(callerVcsIgnored.vcs_reverts, undefined);
+    assert.equal(deriveActualOutcome(callerVcsIgnored).outcome, "HEALTHY");
+  });
+
+  it("ignores historical VCS rows without confirmation metadata and scores confirmed monitor rows", () => {
+    const windowStart = "2026-12-20T12:00:00.000Z";
+    const historical = aggregateProductionObservations(
+      [
+        { signal_name: "vcs_reverts", value: 1, source: "vcs_inference" },
+        { signal_name: "vcs_hotfixes", value: 1, source: "vcs_inference", metadata_json: "{}" },
+        { signal_name: "vcs_investigating_prs", value: 1, source: "vcs_inference" }
+      ],
+      { monitoringStart: windowStart }
+    );
+    assert.equal(historical.vcs_reverts, undefined);
+    assert.equal(historical.vcs_hotfixes, undefined);
+    assert.equal(historical.vcs_investigating_prs, undefined);
+    assert.equal(deriveActualOutcome(historical).outcome, "UNKNOWN");
+
+    const confirmed = aggregateProductionObservations(
+      [
+        {
+          signal_name: "vcs_hotfixes",
+          value: 1,
+          source: "vcs_inference",
+          metadata_json: JSON.stringify({ attribution: "confirmed", monitoring_start: windowStart })
+        }
+      ],
+      { monitoringStart: windowStart }
+    );
+    assert.equal(confirmed.vcs_hotfixes, 1);
+    assert.equal(deriveActualOutcome(confirmed).outcome, "DEGRADED");
+
+    const previousWindowInvestigating = aggregateProductionObservations(
+      [
+        {
+          signal_name: "vcs_investigating_prs",
+          value: 1,
+          source: "vcs_inference",
+          metadata_json: JSON.stringify({ monitoring_start: "2026-12-20T10:00:00.000Z" })
+        }
+      ],
+      { monitoringStart: windowStart }
+    );
+    assert.equal(previousWindowInvestigating.vcs_investigating_prs, undefined);
+    assert.equal(deriveActualOutcome(previousWindowInvestigating).outcome, "UNKNOWN");
   });
 });
 
@@ -220,12 +294,24 @@ describe("production outcome integrity (HTTP & Postgres)", () => {
 
     await agent
       .post(`/api/releases/${blockedReleaseId}/production-signals`)
-      .send({
-        source: "webhook",
-        idempotency_key: `unknown-only-${blockedReleaseId}`,
-        signals: { queue_depth: 12, errorrate: 0.45, vcs_healthy: 1 }
-      })
-      .expect(200);
+      .send(
+        await productionIngestBody(
+          blockedReleaseId,
+          { queue_depth: 12, errorrate: 0.45, vcs_healthy: 1 },
+          { source: "webhook", idempotency_key: `unknown-only-${blockedReleaseId}` }
+        )
+      )
+      .expect(400);
+
+    const ts = nowIso();
+    await run(
+      `INSERT INTO production_observations (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, created_at)
+       VALUES
+         ($1, $2, 'queue_depth', 12, $3, 'datadog', 'hist-unknown-1', $3),
+         ($1, $2, 'errorrate', 0.45, $3, 'datadog', 'hist-unknown-2', $3),
+         ($1, $2, 'vcs_healthy', 1, $3, 'datadog', 'hist-unknown-3', $3)`,
+      [blockedReleaseId, ws, ts]
+    );
 
     const align = await agent.post(`/api/releases/${blockedReleaseId}/production-signals/align`).expect(200);
     assert.equal(align.body.actualOutcome, "UNKNOWN");
@@ -256,20 +342,20 @@ describe("production outcome integrity (HTTP & Postgres)", () => {
 
     await agent
       .post(`/api/releases/${releaseId}/production-signals`)
-      .send({
-        source: "datadog",
-        idempotency_key: `breach-${releaseId}`,
-        signals: { error_rate: 7.2 }
-      })
+      .send(
+        await productionIngestBody(releaseId, { error_rate: 7.2 }, { source: "datadog", idempotency_key: `breach-${releaseId}` })
+      )
       .expect(200);
 
     await agent
       .post(`/api/releases/${releaseId}/production-signals`)
-      .send({
-        source: "datadog",
-        idempotency_key: `later-ok-${releaseId}`,
-        signals: { error_rate: 0.1, queue_depth: 2 }
-      })
+      .send(
+        await productionIngestBody(
+          releaseId,
+          { error_rate: 0.1 },
+          { source: "datadog", idempotency_key: `later-ok-${releaseId}` }
+        )
+      )
       .expect(200);
 
     const align = await agent.post(`/api/releases/${releaseId}/production-signals/align`).expect(200);
@@ -425,5 +511,479 @@ describe("production outcome integrity (HTTP & Postgres)", () => {
     assert.equal(second.alignments_updated, 0);
     assert.equal(second.vcs_windows_relabeled, 0);
     assert.equal(second.audit_written, false);
+  });
+
+  it("assigns source from authenticated identity and ignores caller source or internal VCS options", async () => {
+    const { agent, ws } = await registerWorkspace(app, "source_auth");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "source-auth-v1", accuracy: 95 });
+
+    const human = await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send(
+        await productionIngestBody(
+          releaseId,
+          { errorRate: 0.3 },
+          { source: "vcs_inference", allowVcsInference: true, idempotency_key: `human-${releaseId}` }
+        )
+      )
+      .expect(200);
+    assert.ok(human.body.inserted.includes("error_rate"));
+
+    const humanRow = await queryOne(
+      "SELECT signal_name, source FROM production_observations WHERE release_id = $1 AND idempotency_key = $2",
+      [releaseId, `human-${releaseId}`]
+    );
+    assert.equal(humanRow.signal_name, "error_rate");
+    assert.equal(humanRow.source, "api_human");
+
+    const key = (await agent.post(`/api/workspaces/${ws}/api-keys`).send({ name: "prod-agent" }).expect(201)).body.api_key;
+    await request(app)
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .set("Authorization", `Bearer ${key}`)
+      .send(
+        await productionIngestBody(
+          releaseId,
+          { p95: 240 },
+          { source: "api_human", allowVcsInference: true, idempotency_key: `agent-${releaseId}` }
+        )
+      )
+      .expect(200);
+
+    const agentRow = await queryOne(
+      "SELECT signal_name, source FROM production_observations WHERE release_id = $1 AND idempotency_key = $2",
+      [releaseId, `agent-${releaseId}`]
+    );
+    assert.equal(agentRow.signal_name, "p95latency");
+    assert.equal(agentRow.source, "api_agent");
+
+    const untrusted = await ingestProductionSignals(releaseId, ws, { error_rate: 0.2 }, { source: "webhook" });
+    assert.deepEqual(untrusted.errors, ["untrusted_production_source"]);
+
+    const vcsViaHttpShape = await ingestProductionSignals(
+      releaseId,
+      ws,
+      { vcs_reverts: 1 },
+      { source: "api_human", allowVcsInference: true }
+    );
+    assert.equal(vcsViaHttpShape.inserted.length, 0);
+    assert.ok(vcsViaHttpShape.errors.some((e) => String(e).includes("vcs_counters_not_accepted")));
+  });
+
+  it("rejects production ingest for non-production releases and mismatched commit SHAs", async () => {
+    const { agent, ws } = await registerWorkspace(app, "prod_only");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "prod-only-v1", accuracy: 95 });
+    const body = await productionIngestBody(releaseId, { error_rate: 0.2 });
+
+    await run("UPDATE releases SET environment = 'staging' WHERE id = $1", [releaseId]);
+    const staging = await agent.post(`/api/releases/${releaseId}/production-signals`).send(body).expect(422);
+    assert.equal(staging.body.error, "production_environment_required");
+
+    await run("UPDATE releases SET environment = 'prod' WHERE id = $1", [releaseId]);
+    const mismatch = await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send({ ...body, commit_sha: "ffffffffffffffffffffffffffffffffffffffff" })
+      .expect(409);
+    assert.equal(mismatch.body.error, "evidence_commit_mismatch");
+  });
+
+  it("records heuristic VCS findings on the window without scoring them as incidents", async () => {
+    const { agent, ws } = await registerWorkspace(app, "vcs_heuristic");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "vcs-heuristic-v1", accuracy: 95 });
+    const rel = await queryOne("SELECT commit_sha FROM releases WHERE id = $1", [releaseId]);
+
+    await agent
+      .put(`/api/workspaces/${ws}/vcs-integration`)
+      .send({ provider: "github", owner: "useverdikt", repo: "Verdikt", access_token: "ghp_test_token_123456" })
+      .expect(200);
+
+    const start = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const end = new Date(Date.now() + 90 * 60 * 1000).toISOString();
+    await run(
+      `INSERT INTO vcs_monitoring_windows
+        (release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end, window_minutes, status, created_at)
+       VALUES ($1, $2, $3, 290, $4, $5, 120, 'pending', $6)
+       ON CONFLICT (release_id) DO UPDATE SET monitoring_start = excluded.monitoring_start, monitoring_end = excluded.monitoring_end, status = 'pending', pr_number = 290`,
+      [releaseId, ws, rel.commit_sha, start, end, nowIso()]
+    );
+
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      if (u.includes("/pulls/290")) {
+        return { ok: true, status: 200, json: async () => ({ base: { ref: "main" } }) };
+      }
+      if (u.includes("/commits?")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ sha: "ffff1111", commit: { message: "hotfix: patch auth" } }]
+        };
+      }
+      if (u.includes("/pulls?")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              number: 291,
+              title: "fix: trust the bundled Supabase CA for Postgres TLS",
+              body: "Follow-up for #290",
+              labels: [{ name: "incident" }],
+              state: "closed",
+              created_at: start,
+              merged_at: new Date(Date.parse(start) + 5 * 60 * 1000).toISOString()
+            }
+          ]
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    const windowRow = await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]);
+    const status = await scanWindow(windowRow);
+    assert.equal(status, "scanning");
+
+    const updatedWin = await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]);
+    assert.notEqual(updatedWin.inferred_outcome, "INCIDENT");
+    assert.notEqual(updatedWin.inferred_outcome, "DEGRADED");
+    const findings = JSON.parse(updatedWin.findings_json);
+    assert.equal(findings.hotfix_commits[0].match_kind, "heuristic");
+    assert.equal(findings.incident_prs_merged[0].match_kind, "heuristic");
+
+    const obs = await queryAll("SELECT * FROM production_observations WHERE release_id = $1", [releaseId]);
+    assert.equal(obs.length, 0, "heuristic VCS findings must not write scoring observations");
+  });
+
+  it("ingests confirmed VCS findings and clears investigating when the open PR count returns to zero", async () => {
+    const { agent, ws } = await registerWorkspace(app, "vcs_confirmed");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "vcs-confirmed-v1", accuracy: 95 });
+    const rel = await queryOne("SELECT commit_sha FROM releases WHERE id = $1", [releaseId]);
+
+    await agent
+      .put(`/api/workspaces/${ws}/vcs-integration`)
+      .send({ provider: "github", owner: "useverdikt", repo: "Verdikt", access_token: "ghp_test_token_123456" })
+      .expect(200);
+
+    const start = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const end = new Date(Date.now() + 90 * 60 * 1000).toISOString();
+    await run(
+      `INSERT INTO vcs_monitoring_windows
+        (release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end, window_minutes, status, created_at)
+       VALUES ($1, $2, $3, 290, $4, $5, 120, 'pending', $6)
+       ON CONFLICT (release_id) DO UPDATE SET monitoring_start = excluded.monitoring_start, monitoring_end = excluded.monitoring_end, status = 'pending', pr_number = 290`,
+      [releaseId, ws, rel.commit_sha, start, end, nowIso()]
+    );
+
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      if (u.includes("/pulls/290")) {
+        return { ok: true, status: 200, json: async () => ({ base: { ref: "main" } }) };
+      }
+      if (u.includes("/pulls?")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              number: 291,
+              title: "investigate prod regression",
+              body: `Tracking ${rel.commit_sha}`,
+              labels: [{ name: "incident" }],
+              state: "open",
+              created_at: start,
+              merged_at: null
+            }
+          ]
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    let windowRow = await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]);
+    assert.equal(await scanWindow(windowRow), "scanning");
+    const investigating = await queryOne(
+      "SELECT value FROM production_observations WHERE release_id = $1 AND signal_name = 'vcs_investigating_prs' ORDER BY id DESC LIMIT 1",
+      [releaseId]
+    );
+    assert.equal(Number(investigating.value), 1);
+
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      if (u.includes("/pulls/290")) {
+        return { ok: true, status: 200, json: async () => ({ base: { ref: "main" } }) };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    windowRow = await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]);
+    assert.equal(await scanWindow(windowRow), "scanning");
+    const cleared = await queryOne(
+      "SELECT value, metadata_json FROM production_observations WHERE release_id = $1 AND signal_name = 'vcs_investigating_prs' ORDER BY id DESC LIMIT 1",
+      [releaseId]
+    );
+    assert.equal(Number(cleared.value), 0);
+    const clearedMeta = JSON.parse(cleared.metadata_json);
+    assert.equal(Date.parse(clearedMeta.monitoring_start), Date.parse(start));
+    assert.equal(clearedMeta.attribution, null);
+  });
+
+  it("rejects HTTP production ingest when units, observed_at, or future timing are missing or invalid", async () => {
+    const { agent, ws } = await registerWorkspace(app, "http_contract");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "http-contract-v1", accuracy: 95 });
+    const valid = await productionIngestBody(releaseId, { error_rate: 0.2 });
+
+    const missingUnits = { ...valid };
+    delete missingUnits.units;
+    const unitsRes = await agent.post(`/api/releases/${releaseId}/production-signals`).send(missingUnits).expect(400);
+    assert.equal(unitsRes.body.error, "units_required");
+
+    const missingObserved = { ...valid };
+    delete missingObserved.observed_at;
+    const observedRes = await agent.post(`/api/releases/${releaseId}/production-signals`).send(missingObserved).expect(400);
+    assert.equal(observedRes.body.error, "observed_at_required");
+
+    const futureRes = await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send({ ...valid, observed_at: new Date(Date.now() + 10 * 60 * 1000).toISOString() })
+      .expect(422);
+    assert.equal(futureRes.body.error, "observed_at_in_future");
+  });
+
+  it("scores a confirmed hotfix scan as DEGRADED and a confirmed incident PR scan as INCIDENT", async () => {
+    const { agent, ws } = await registerWorkspace(app, "vcs_scan_score");
+    await agent
+      .put(`/api/workspaces/${ws}/vcs-integration`)
+      .send({ provider: "github", owner: "useverdikt", repo: "Verdikt", access_token: "ghp_test_token_123456" })
+      .expect(200);
+
+    const hotfixReleaseId = await createVerdictedRelease(agent, ws, { version: "vcs-hotfix-v1", accuracy: 95 });
+    const hotfixRel = await queryOne("SELECT commit_sha FROM releases WHERE id = $1", [hotfixReleaseId]);
+    const start = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const end = new Date(Date.now() + 90 * 60 * 1000).toISOString();
+    await run(
+      `INSERT INTO vcs_monitoring_windows
+        (release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end, window_minutes, status, created_at)
+       VALUES ($1, $2, $3, 290, $4, $5, 120, 'pending', $6)
+       ON CONFLICT (release_id) DO UPDATE SET monitoring_start = excluded.monitoring_start, monitoring_end = excluded.monitoring_end, status = 'pending', pr_number = 290`,
+      [hotfixReleaseId, ws, hotfixRel.commit_sha, start, end, nowIso()]
+    );
+
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      if (u.includes("/pulls/290")) {
+        return { ok: true, status: 200, json: async () => ({ base: { ref: "main" } }) };
+      }
+      if (u.includes("/commits?")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ sha: "ffff1111", commit: { message: `hotfix: patch auth ${hotfixRel.commit_sha}` } }]
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    let windowRow = await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [hotfixReleaseId]);
+    assert.equal(await scanWindow(windowRow), "scanning");
+    const hotfixWin = await queryOne("SELECT inferred_outcome FROM vcs_monitoring_windows WHERE release_id = $1", [hotfixReleaseId]);
+    assert.equal(hotfixWin.inferred_outcome, "DEGRADED");
+    const hotfixObs = await queryOne(
+      "SELECT value, metadata_json FROM production_observations WHERE release_id = $1 AND signal_name = 'vcs_hotfixes' ORDER BY id DESC LIMIT 1",
+      [hotfixReleaseId]
+    );
+    assert.equal(Number(hotfixObs.value), 1);
+    const hotfixMeta = JSON.parse(hotfixObs.metadata_json);
+    assert.equal(hotfixMeta.attribution, "confirmed");
+    assert.equal(Date.parse(hotfixMeta.monitoring_start), Date.parse(start));
+    const hotfixAlign = await queryOne("SELECT actual_outcome, alignment FROM outcome_alignments WHERE release_id = $1", [hotfixReleaseId]);
+    assert.equal(hotfixAlign.actual_outcome, "DEGRADED");
+    assert.equal(hotfixAlign.alignment, "MISS");
+
+    const incidentReleaseId = await createVerdictedRelease(agent, ws, { version: "vcs-incident-v1", accuracy: 95 });
+    const incidentRel = await queryOne("SELECT commit_sha FROM releases WHERE id = $1", [incidentReleaseId]);
+    await run(
+      `INSERT INTO vcs_monitoring_windows
+        (release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end, window_minutes, status, created_at)
+       VALUES ($1, $2, $3, 290, $4, $5, 120, 'pending', $6)
+       ON CONFLICT (release_id) DO UPDATE SET monitoring_start = excluded.monitoring_start, monitoring_end = excluded.monitoring_end, status = 'pending', pr_number = 290`,
+      [incidentReleaseId, ws, incidentRel.commit_sha, start, end, nowIso()]
+    );
+
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      if (u.includes("/pulls/290")) {
+        return { ok: true, status: 200, json: async () => ({ base: { ref: "main" } }) };
+      }
+      if (u.includes("/pulls?")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              number: 291,
+              title: "incident rollback",
+              body: `Rollback for ${incidentRel.commit_sha}`,
+              labels: [{ name: "incident" }],
+              state: "closed",
+              created_at: start,
+              merged_at: new Date(Date.parse(start) + 5 * 60 * 1000).toISOString()
+            }
+          ]
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    windowRow = await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [incidentReleaseId]);
+    assert.equal(await scanWindow(windowRow), "scanning");
+    const incidentWin = await queryOne("SELECT inferred_outcome FROM vcs_monitoring_windows WHERE release_id = $1", [incidentReleaseId]);
+    assert.equal(incidentWin.inferred_outcome, "INCIDENT");
+    const incidentObs = await queryOne(
+      "SELECT value, metadata_json FROM production_observations WHERE release_id = $1 AND signal_name = 'vcs_incident_prs' ORDER BY id DESC LIMIT 1",
+      [incidentReleaseId]
+    );
+    assert.equal(Number(incidentObs.value), 1);
+    assert.equal(JSON.parse(incidentObs.metadata_json).attribution, "confirmed");
+    const incidentAlign = await queryOne("SELECT actual_outcome, alignment FROM outcome_alignments WHERE release_id = $1", [incidentReleaseId]);
+    assert.equal(incidentAlign.actual_outcome, "INCIDENT");
+    assert.equal(incidentAlign.alignment, "MISS");
+  });
+
+  it("does not let a previous window investigating state trigger a clear or recompute on a silent refreshed window", async () => {
+    const { agent, ws } = await registerWorkspace(app, "vcs_window_scope");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "vcs-window-v1", accuracy: 95 });
+    const rel = await queryOne("SELECT * FROM releases WHERE id = $1", [releaseId]);
+
+    await agent
+      .put(`/api/workspaces/${ws}/vcs-integration`)
+      .send({ provider: "github", owner: "useverdikt", repo: "Verdikt", access_token: "ghp_test_token_123456" })
+      .expect(200);
+
+    const start = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const end = new Date(Date.now() + 90 * 60 * 1000).toISOString();
+    await run(
+      `INSERT INTO vcs_monitoring_windows
+        (release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end, window_minutes, status, created_at)
+       VALUES ($1, $2, $3, 290, $4, $5, 120, 'pending', $6)
+       ON CONFLICT (release_id) DO UPDATE SET monitoring_start = excluded.monitoring_start, monitoring_end = excluded.monitoring_end, status = 'pending', pr_number = 290`,
+      [releaseId, ws, rel.commit_sha, start, end, nowIso()]
+    );
+
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      if (u.includes("/pulls/290")) {
+        return { ok: true, status: 200, json: async () => ({ base: { ref: "main" } }) };
+      }
+      if (u.includes("/pulls?")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              number: 291,
+              title: "investigate prod regression",
+              body: `Tracking ${rel.commit_sha}`,
+              labels: [{ name: "incident" }],
+              state: "open",
+              created_at: start,
+              merged_at: null
+            }
+          ]
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    let windowRow = await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]);
+    assert.equal(await scanWindow(windowRow), "scanning");
+    const beforeAlign = await queryOne("SELECT actual_outcome, alignment, updated_at FROM outcome_alignments WHERE release_id = $1", [releaseId]);
+    assert.equal(beforeAlign.actual_outcome, "INVESTIGATING");
+    const obsBefore = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [releaseId]);
+    assert.ok(obsBefore.length > 0);
+
+    await refreshMonitoringWindowForProd(rel);
+    const refreshed = await queryOne("SELECT monitoring_start FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]);
+    assert.notEqual(Date.parse(refreshed.monitoring_start), Date.parse(start));
+
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      if (u.includes("/pulls/290")) {
+        return { ok: true, status: 200, json: async () => ({ base: { ref: "main" } }) };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    windowRow = await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]);
+    await scanWindow(windowRow);
+
+    const obsAfter = await queryAll("SELECT id, signal_name, value FROM production_observations WHERE release_id = $1 ORDER BY id ASC", [releaseId]);
+    assert.equal(obsAfter.length, obsBefore.length, "silent refreshed window must not write observations");
+    assert.equal(
+      obsAfter.some((row) => row.signal_name === "vcs_investigating_prs" && Number(row.value) === 0),
+      false,
+      "previous-window investigating must not trigger a new clear"
+    );
+
+    const afterAlign = await queryOne("SELECT actual_outcome, alignment, updated_at FROM outcome_alignments WHERE release_id = $1", [releaseId]);
+    assert.equal(afterAlign.actual_outcome, beforeAlign.actual_outcome);
+    assert.equal(afterAlign.alignment, beforeAlign.alignment);
+    assert.equal(afterAlign.updated_at, beforeAlign.updated_at);
+  });
+
+  it("leaves historical VCS observations unchanged and may recompute a later live alignment to UNKNOWN", async () => {
+    const { agent, ws } = await registerWorkspace(app, "hist_live_align");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "hist-live-v1", accuracy: 95 });
+    const ts = nowIso();
+
+    await run(
+      `INSERT INTO production_observations (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, created_at)
+       VALUES ($1, $2, 'vcs_reverts', 1, $3, 'vcs_inference', 'hist-unconfirmed', $3)`,
+      [releaseId, ws, ts]
+    );
+    await run(
+      `INSERT INTO outcome_alignments
+        (release_id, workspace_id, recommended_verdict, actual_outcome, alignment, signal_deltas_json, outcome_criteria_json, over_block_suggestions_json, computed_at, updated_at)
+       VALUES ($1, $2, 'CERTIFIED', 'INCIDENT', 'MISS', '{"vcs_reverts":{"post":1}}', '[]', '[]', $3, $3)`,
+      [releaseId, ws, ts]
+    );
+
+    const healthBefore = await getWorkspaceProductionHealth(ws);
+    const stored = healthBefore.alignments.find((row) => row.release_id === releaseId);
+    assert.equal(stored.actual_outcome, "INCIDENT");
+    assert.equal(stored.alignment, "MISS");
+
+    const align = await agent.post(`/api/releases/${releaseId}/production-signals/align`).expect(200);
+    assert.equal(align.body.actualOutcome, "UNKNOWN");
+    assert.equal(align.body.alignment, "UNKNOWN");
+
+    const obs = await queryAll(
+      "SELECT signal_name, value, source, metadata_json FROM production_observations WHERE release_id = $1",
+      [releaseId]
+    );
+    assert.equal(obs.length, 1);
+    assert.equal(obs[0].signal_name, "vcs_reverts");
+    assert.equal(Number(obs[0].value), 1);
+    assert.equal(obs[0].source, "vcs_inference");
+    assert.equal(obs[0].metadata_json, null);
   });
 });

@@ -140,6 +140,37 @@ describe("sweep guarantees (#327)", () => {
     assert.equal(keys.size, 4);
   });
 
+  it("V2: window key prefixes keep millisecond precision for ISO strings and Date objects", () => {
+    const iso = "2026-12-20T12:34:56.789Z";
+    const asDate = new Date(iso);
+    const isoPrefix = vcsMonitor.vcsWindowKeyPrefix({ release_id: "rel_ms", monitoring_start: iso });
+    const datePrefix = vcsMonitor.vcsWindowKeyPrefix({ release_id: "rel_ms", monitoring_start: asDate });
+    assert.equal(isoPrefix, `vcs_rel_ms_${asDate.getTime()}_`);
+    assert.equal(datePrefix, isoPrefix);
+  });
+
+  it("V2: windows in the same second with different milliseconds get distinct prefixes", () => {
+    const earlierIso = "2026-12-20T12:34:56.100Z";
+    const laterIso = "2026-12-20T12:34:56.800Z";
+    const earlierDate = new Date(earlierIso);
+    const laterDate = new Date(laterIso);
+    const prefixes = new Set([
+      vcsMonitor.vcsWindowKeyPrefix({ release_id: "rel_same_sec", monitoring_start: earlierIso }),
+      vcsMonitor.vcsWindowKeyPrefix({ release_id: "rel_same_sec", monitoring_start: laterIso }),
+      vcsMonitor.vcsWindowKeyPrefix({ release_id: "rel_same_sec", monitoring_start: earlierDate }),
+      vcsMonitor.vcsWindowKeyPrefix({ release_id: "rel_same_sec", monitoring_start: laterDate })
+    ]);
+    assert.equal(prefixes.size, 2);
+    assert.equal(
+      vcsMonitor.vcsWindowKeyPrefix({ release_id: "rel_same_sec", monitoring_start: earlierIso }),
+      vcsMonitor.vcsWindowKeyPrefix({ release_id: "rel_same_sec", monitoring_start: earlierDate })
+    );
+    assert.equal(
+      vcsMonitor.vcsWindowKeyPrefix({ release_id: "rel_same_sec", monitoring_start: laterIso }),
+      vcsMonitor.vcsWindowKeyPrefix({ release_id: "rel_same_sec", monitoring_start: laterDate })
+    );
+  });
+
   it("V3: retryable provider failures on a closed window stop at the scan cap", async () => {
     const release = await seedRelease({ status: "CERTIFIED", environment: "prod" });
     await setVcsIntegration(release.workspace_id, {

@@ -8,6 +8,12 @@ const { queryOne, queryAll, run, transaction } = require("../database");
 const { nowIso } = require("../lib/time");
 const { safeJsonParse } = require("../lib/safeJson");
 const { parseRecommendationBlob } = require("./intelligenceBuilder");
+const {
+  HTTP_SOURCES,
+  VCS_SOURCE,
+  canonicalizeProductionSignalName,
+  isVcsSignalName
+} = require("../lib/productionObservationContract");
 
 const RUNTIME_OUTCOME_CRITERIA = {
   error_rate: [
@@ -88,10 +94,54 @@ function isValidObservationValue(signalName, value) {
  * - Non-classifying / unknown signals: latest finite value (stored for deltas
  *   only; never establishes HEALTHY).
  */
-function aggregateProductionObservations(postRows) {
+function observationMetadata(row) {
+  if (row?.metadata && typeof row.metadata === "object" && !Array.isArray(row.metadata)) {
+    return row.metadata;
+  }
+  return safeJsonParse(row?.metadata_json, null) || {};
+}
+
+function toEpochMs(value) {
+  if (value instanceof Date) return value.getTime();
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : NaN;
+}
+
+function sameMonitoringWindow(left, right) {
+  if (!left || !right) return false;
+  const leftMs = toEpochMs(left);
+  const rightMs = toEpochMs(right);
+  return Number.isFinite(leftMs) && Number.isFinite(rightMs) && leftMs === rightMs;
+}
+
+/**
+ * VCS scoring is fail-closed:
+ * - incident/degradation counters require trusted monitor source and
+ *   server-generated confirmed attribution
+ * - investigating state requires trusted monitor provenance and current-window
+ *   identity, not incident attribution
+ * Historical rows without that metadata stay stored and do not score.
+ */
+function scoringSignalName(row, monitoringStart = null) {
+  const raw = row?.signal_name;
+  if (!raw) return null;
+  if (isVcsSignalName(raw)) {
+    if (row?.source !== VCS_SOURCE) return null;
+    const meta = observationMetadata(row);
+    if (raw === "vcs_investigating_prs") {
+      if (!sameMonitoringWindow(meta.monitoring_start, monitoringStart)) return null;
+      return raw;
+    }
+    return meta.attribution === "confirmed" ? raw : null;
+  }
+  return canonicalizeProductionSignalName(raw) || raw;
+}
+
+function aggregateProductionObservations(postRows, opts = {}) {
+  const monitoringStart = opts.monitoringStart || null;
   const aggregated = {};
   for (const row of postRows || []) {
-    const name = row?.signal_name;
+    const name = scoringSignalName(row, monitoringStart);
     const value = row?.value;
     if (!name || typeof value !== "number" || !Number.isFinite(value)) continue;
 
@@ -125,18 +175,52 @@ const INSERT_OBS_SQL = `
 `;
 
 async function ingestProductionSignals(releaseId, workspaceId, signals, opts = {}) {
-  const { source = "webhook", idempotencyKey = null, metadata = null } = opts;
+  const {
+    source = null,
+    allowVcsInference = false,
+    idempotencyKey = null,
+    metadata = null,
+    observedAt = null
+  } = opts;
   const now = nowIso();
+  const observed_at = observedAt || now;
   const metaJson = metadata ? JSON.stringify(metadata) : null;
+  const vcsPath = allowVcsInference === true && source === VCS_SOURCE;
+  const httpPath = HTTP_SOURCES.has(source);
 
   const inserted = [];
   const duplicates = [];
   const errors = [];
 
+  if (!vcsPath && !httpPath) {
+    return { inserted, duplicates, errors: ["untrusted_production_source"] };
+  }
+
   await transaction(async (tx) => {
-    for (const [signalName, value] of Object.entries(signals)) {
+    for (const [rawName, value] of Object.entries(signals || {})) {
+      let signalName = rawName;
+      if (vcsPath) {
+        if (!isVcsSignalName(rawName)) {
+          errors.push(`${rawName}: VCS ingest accepts vcs_* counters only`);
+          continue;
+        }
+      } else {
+        if (isVcsSignalName(rawName)) {
+          errors.push(`${rawName}: vcs_counters_not_accepted`);
+          continue;
+        }
+        signalName = canonicalizeProductionSignalName(rawName);
+        if (!signalName) {
+          errors.push(`${rawName}: unknown_production_signal`);
+          continue;
+        }
+      }
       if (typeof value !== "number" || !Number.isFinite(value)) {
         errors.push(`${signalName}: value must be a finite number`);
+        continue;
+      }
+      if (!isValidObservationValue(signalName, value) && (vcsPath || canonicalizeProductionSignalName(signalName))) {
+        errors.push(`${signalName}: value_out_of_domain`);
         continue;
       }
       if (idempotencyKey) {
@@ -150,7 +234,17 @@ async function ingestProductionSignals(releaseId, workspaceId, signals, opts = {
         }
       }
       try {
-        await tx.run(INSERT_OBS_SQL, [releaseId, workspaceId, signalName, value, now, source, idempotencyKey, metaJson, now]);
+        await tx.run(INSERT_OBS_SQL, [
+          releaseId,
+          workspaceId,
+          signalName,
+          value,
+          observed_at,
+          source,
+          idempotencyKey,
+          metaJson,
+          now
+        ]);
         inserted.push(signalName);
       } catch (err) {
         if (err.message?.includes("UNIQUE") || err.message?.includes("duplicate")) duplicates.push(signalName);
@@ -257,12 +351,18 @@ async function computeOutcomeAlignment(releaseId, workspaceId, opts = {}) {
   for (const r of preRows) preMap[r.signal_id] = r.value;
 
   const postRows = await dbQueryAll(
-    "SELECT signal_name, value FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
+    "SELECT signal_name, value, source, metadata_json FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
     [releaseId]
   );
   if (postRows.length === 0) return null;
 
-  const postMap = aggregateProductionObservations(postRows);
+  const window = await dbQueryOne(
+    "SELECT monitoring_start FROM vcs_monitoring_windows WHERE release_id = $1",
+    [releaseId]
+  );
+  const postMap = aggregateProductionObservations(postRows, {
+    monitoringStart: window?.monitoring_start || null
+  });
 
   const signalDeltas = {};
   for (const [name, postVal] of Object.entries(postMap)) {
@@ -506,6 +606,9 @@ async function getProductionAdjustment(workspaceId) {
 }
 
 async function getWorkspaceProductionHealth(workspaceId) {
+  // Health reads stored alignments. Historical VCS-only rows remain as recorded
+  // until a later live /align or ingest recomputes them under the current
+  // scoring rules. This path does not rewrite observations or alignments.
   const alignments = await queryAll(
     `
     SELECT oa.*, r.version, r.status AS release_status, r.verdict_issued_at,
