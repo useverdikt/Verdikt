@@ -18,6 +18,7 @@ const {
   productionSourceFromAuth,
   validateHttpProductionIngest
 } = require("../../lib/productionObservationContract");
+const { stripReservedHttpMetadata, observationResponseLinks } = require("../../lib/productionEvidenceEnvelope");
 
 module.exports = function registerRoutes(app) {
   // ─── Recommendation Engine ────────────────────────────────────────────────────
@@ -29,6 +30,11 @@ module.exports = function registerRoutes(app) {
     const { idempotency_key: bodyKey, metadata } = req.body || {};
     const releaseId = req.params.releaseId;
     const workspaceId = req.releaseRow.workspace_id;
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, "envelope")) {
+      return sendError(res, req, 400, "envelope_not_accepted", {
+        message: "Callers cannot submit a production evidence envelope."
+      });
+    }
     const source = productionSourceFromAuth(req.auth);
     if (!source) {
       return sendError(res, req, 403, "untrusted_production_source", {
@@ -51,8 +57,12 @@ module.exports = function registerRoutes(app) {
       allowVcsInference: false,
       idempotencyKey,
       observedAt: validated.observed_at,
+      auth: req.auth,
+      release: req.releaseRow,
       metadata: {
-        ...(metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata : {}),
+        ...stripReservedHttpMetadata(
+          metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata : {}
+        ),
         units: validated.units,
         commit_sha: validated.commit_sha
       }
@@ -61,7 +71,12 @@ module.exports = function registerRoutes(app) {
     if (result.inserted.length === 0 && result.duplicates.length > 0) {
       return sendError(res, req, 409, "duplicate_request", {
         message: "All signals already recorded under this idempotency key.",
-        details: { idempotency_key: idempotencyKey, duplicates: result.duplicates }
+        details: {
+          idempotency_key: idempotencyKey,
+          duplicates: result.duplicates,
+          batch_id: result.batch_id,
+          envelopes: result.envelopes
+        }
       });
     }
 
@@ -70,9 +85,18 @@ module.exports = function registerRoutes(app) {
       inserted: result.inserted,
       duplicates: result.duplicates,
       errors: result.errors,
-      idempotency_key: idempotencyKey
+      idempotency_key: idempotencyKey,
+      batch_id: result.batch_id,
+      envelopes: result.envelopes,
+      links: observationResponseLinks(releaseId)
     });
     } catch (e) {
+      if (e?.code === "alignment_compute_failed") {
+        return sendError(res, req, 500, "alignment_compute_failed", {
+          message: "Production observations were recorded, but outcome alignment failed.",
+          details: e.details || { release_id: req.params.releaseId, links: observationResponseLinks(req.params.releaseId) }
+        });
+      }
       next(e);
     }
   });
@@ -83,7 +107,7 @@ module.exports = function registerRoutes(app) {
    */
   app.get("/api/releases/:releaseId/production-signals", authMiddleware, requireReleaseAccess, async (req, res, next) => {
     try {
-    const observations = await getProductionObservations(req.params.releaseId);
+    const observations = await getProductionObservations(req.params.releaseId, { auth: req.auth });
     return res.json({ release_id: req.params.releaseId, observations });
     } catch (e) {
       next(e);

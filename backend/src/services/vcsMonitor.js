@@ -25,7 +25,12 @@ const { nowIso } = require("../lib/time");
 const { toFiniteNumberOrNull } = require("../lib/numberParse");
 const { log, inc } = require("../lib/observability");
 const { getVcsIntegration, githubRepoApiUrl } = require("./vcsWriteback");
-const { ingestProductionSignals } = require("./productionFeedback");
+const {
+  ingestProductionSignals,
+  ensureReleaseAlignmentCurrent,
+  alignmentNeedsObservationRecompute,
+  aggregateProductionObservations
+} = require("./productionFeedback");
 const {
   emptyFindings,
   classifyCommitMessage,
@@ -238,6 +243,66 @@ async function windowStillCurrent(releaseId, monitoringStart) {
   return Boolean(row);
 }
 
+function findingsHaveEntries(findings) {
+  return Boolean(
+    findings &&
+      ((findings.revert_commits || []).length > 0 ||
+        (findings.hotfix_commits || []).length > 0 ||
+        (findings.incident_prs_merged || []).length > 0 ||
+        (findings.investigating_prs || []).length > 0)
+  );
+}
+
+function storedVcsScoringSignals(aggregated) {
+  return {
+    vcs_reverts: Number(aggregated?.vcs_reverts || 0),
+    vcs_hotfixes: Number(aggregated?.vcs_hotfixes || 0),
+    vcs_incident_prs: Number(aggregated?.vcs_incident_prs || 0),
+    vcs_investigating_prs: Number(aggregated?.vcs_investigating_prs || 0)
+  };
+}
+
+async function closedWindowRecordFromStoredEvidence({
+  releaseId,
+  monitoringStart,
+  findings,
+  scoringSignals,
+  inferredOutcome
+}) {
+  if (inferredOutcome !== "NO_INCIDENT_FOUND") {
+    return { findings, scoringSignals, inferredOutcome };
+  }
+
+  const postRows = await queryAll(
+    "SELECT id, signal_name, value, source, metadata_json FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
+    [releaseId]
+  );
+  const aggregated = aggregateProductionObservations(postRows, { monitoringStart });
+  const storedSignals = storedVcsScoringSignals(aggregated);
+  const storedOutcome = deriveInferredOutcome(storedSignals, true);
+  if (storedOutcome === "NO_INCIDENT_FOUND") {
+    return { findings, scoringSignals, inferredOutcome };
+  }
+
+  let recordedFindings = findings;
+  if (!findingsHaveEntries(findings)) {
+    const existing = await queryOne(
+      "SELECT findings_json FROM vcs_monitoring_windows WHERE release_id = $1",
+      [releaseId]
+    );
+    try {
+      const prior = existing?.findings_json ? JSON.parse(existing.findings_json) : null;
+      if (findingsHaveEntries(prior)) recordedFindings = prior;
+    } catch (_) {}
+  }
+
+  return {
+    findings: recordedFindings,
+    scoringSignals: storedSignals,
+    inferredOutcome: storedOutcome
+  };
+}
+
 async function scanWindow(window) {
   const { release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end } = window;
 
@@ -327,9 +392,65 @@ async function scanWindow(window) {
     console.log(`[vcs_monitor] ${release_id} → ${inferredOutcome} (${JSON.stringify(scoringSignals)})`);
   }
 
+  // Closed windows must not complete while stored eligible observations are
+  // missing from the last successful alignment, including empty provider reads
+  // and scans that skip ingest.
+  if (windowClosed) {
+    await ensureReleaseAlignmentCurrent(release_id, workspace_id);
+  }
+
+  const windowRecord = windowClosed
+    ? await closedWindowRecordFromStoredEvidence({
+        releaseId: release_id,
+        monitoringStart: monitoring_start,
+        findings,
+        scoringSignals,
+        inferredOutcome
+      })
+    : { findings, scoringSignals, inferredOutcome };
+
   const newStatus = windowClosed ? "complete" : "scanning";
-  const marked = await markWindow(release_id, monitoring_start, newStatus, findings, scoringSignals, inferredOutcome);
-  return marked ? newStatus : "superseded";
+  const marked = await markWindow(
+    release_id,
+    monitoring_start,
+    newStatus,
+    windowRecord.findings,
+    windowRecord.scoringSignals,
+    windowRecord.inferredOutcome
+  );
+  if (!marked) return "superseded";
+
+  // An insert can land after the pre-complete currency check. Re-verify and
+  // leave the window incomplete if alignment cannot incorporate those rows.
+  if (windowClosed && (await alignmentNeedsObservationRecompute(release_id))) {
+    try {
+      await ensureReleaseAlignmentCurrent(release_id, workspace_id);
+    } catch (err) {
+      await markWindow(
+        release_id,
+        monitoring_start,
+        "scanning",
+        windowRecord.findings,
+        windowRecord.scoringSignals,
+        windowRecord.inferredOutcome
+      );
+      throw err;
+    }
+    if (await alignmentNeedsObservationRecompute(release_id)) {
+      await markWindow(
+        release_id,
+        monitoring_start,
+        "scanning",
+        windowRecord.findings,
+        windowRecord.scoringSignals,
+        windowRecord.inferredOutcome
+      );
+      await ensureReleaseAlignmentCurrent(release_id, workspace_id);
+      return "scanning";
+    }
+  }
+
+  return newStatus;
 }
 
 /**

@@ -18,12 +18,13 @@ const { afterEach, describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const request = require("supertest");
 
-const { queryAll, queryOne, run } = require("../src/database");
+const { queryAll, queryOne, run, transaction } = require("../src/database");
 const { nowIso } = require("../src/lib/time");
 const {
   createApp,
   ensureWorkspaceSeeded,
   seedDefaultThresholdsForTest,
+  setUserRole,
   writeAudit
 } = require("./helpers/backendFixtures");
 const {
@@ -32,7 +33,8 @@ const {
   ingestProductionSignals,
   computeOutcomeAlignment,
   computeProductionAdjustment,
-  getWorkspaceProductionHealth
+  getWorkspaceProductionHealth,
+  alignmentNeedsObservationRecompute
 } = require("../src/services/productionFeedback");
 const { scanWindow, refreshMonitoringWindowForProd } = require("../src/services/vcsMonitor");
 const { verifyAuditIntegrity } = require("../src/services/auditIntegrity");
@@ -84,6 +86,14 @@ async function createVerdictedRelease(agent, ws, { version, accuracy = 95, minAc
   await agent.post(`/api/releases/${releaseId}/recommendation/compute`).expect(200);
   await run("UPDATE releases SET environment = 'prod' WHERE id = $1", [releaseId]);
   return releaseId;
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 async function productionIngestBody(releaseId, signals, extra = {}) {
@@ -229,6 +239,50 @@ describe("deriveActualOutcome & observation aggregation (unit)", () => {
     );
     assert.equal(previousWindowInvestigating.vcs_investigating_prs, undefined);
     assert.equal(deriveActualOutcome(previousWindowInvestigating).outcome, "UNKNOWN");
+  });
+
+  it("records observation ids only for rows that pass V1 scoring filters", () => {
+    const windowStart = "2026-12-20T12:00:00.000Z";
+    const { aggregated, includedIds } = aggregateProductionObservations(
+      [
+        { id: 1, signal_name: "vcs_reverts", value: 1, source: "vcs_inference" },
+        {
+          id: 2,
+          signal_name: "vcs_hotfixes",
+          value: 1,
+          source: "vcs_inference",
+          metadata_json: JSON.stringify({ attribution: "confirmed", monitoring_start: windowStart })
+        },
+        {
+          id: 3,
+          signal_name: "vcs_investigating_prs",
+          value: 1,
+          source: "vcs_inference",
+          metadata_json: JSON.stringify({ monitoring_start: "2026-12-20T10:00:00.000Z" })
+        },
+        { id: 4, signal_name: "error_rate", value: 0.2, source: "api_human" }
+      ],
+      { monitoringStart: windowStart, collectIncludedIds: true }
+    );
+    assert.equal(aggregated.vcs_hotfixes, 1);
+    assert.equal(aggregated.error_rate, 0.2);
+    assert.equal(aggregated.vcs_reverts, undefined);
+    assert.equal(aggregated.vcs_investigating_prs, undefined);
+    assert.deepEqual(includedIds, ["2", "4"]);
+  });
+
+  it("aggregates the same scored map whether envelope_json is present or absent", () => {
+    const rows = [
+      { id: 11, signal_name: "error_rate", value: 7.2, source: "api_human" },
+      { id: 12, signal_name: "accuracy", value: 93, source: "api_human" }
+    ];
+    const withoutEnvelope = aggregateProductionObservations(rows);
+    const withEnvelope = aggregateProductionObservations(
+      rows.map((row) => ({ ...row, envelope_json: JSON.stringify({ envelope_version: 1, payload: { value: 0 } }) }))
+    );
+    assert.deepEqual(withEnvelope, withoutEnvelope);
+    assert.equal(deriveActualOutcome(withEnvelope).outcome, deriveActualOutcome(withoutEnvelope).outcome);
+    assert.equal(deriveActualOutcome(withEnvelope).outcome, "INCIDENT");
   });
 });
 
@@ -985,5 +1039,1100 @@ describe("production outcome integrity (HTTP & Postgres)", () => {
     assert.equal(Number(obs[0].value), 1);
     assert.equal(obs[0].source, "vcs_inference");
     assert.equal(obs[0].metadata_json, null);
+  });
+
+  it("stores a V2 HTTP envelope without changing V1 scoring or accepting caller envelopes", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_http_env");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-http-v1", accuracy: 95 });
+
+    const forged = await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send({
+        ...(await productionIngestBody(releaseId, { error_rate: 0.2 })),
+        envelope: { origin_class: "independently_observed" }
+      })
+      .expect(400);
+    assert.equal(forged.body.error, "envelope_not_accepted");
+
+    const posted = await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send(
+        await productionIngestBody(
+          releaseId,
+          { error_rate: 7.2 },
+          {
+            idempotency_key: `v2-http-${releaseId}`,
+            metadata: { attribution: "confirmed", pipeline: "deploy-9" }
+          }
+        )
+      )
+      .expect(200);
+    assert.ok(posted.body.batch_id);
+    assert.equal(posted.body.links.release, `/releases?release=${releaseId}`);
+    assert.equal(posted.body.envelopes[0].envelope.envelope_version, 1);
+    assert.equal(posted.body.envelopes[0].envelope.provenance.origin_class, "self_reported");
+    assert.equal(posted.body.envelopes[0].envelope.provenance.verdikt_authorship_verified, false);
+    assert.equal(posted.body.envelopes[0].envelope.provenance.origin_verifiable, false);
+    assert.equal(posted.body.envelopes[0].envelope.provenance.provider_cryptographic_attestation, false);
+    assert.equal(posted.body.envelopes[0].envelope.provenance.actor_name, null);
+    assert.equal(posted.body.envelopes[0].envelope.integrity.content_hash_valid, true);
+    assert.equal(posted.body.envelopes[0].envelope.links, undefined);
+
+    const stored = await queryOne(
+      "SELECT metadata_json, envelope_json, batch_id FROM production_observations WHERE release_id = $1 AND signal_name = 'error_rate'",
+      [releaseId]
+    );
+    const meta = JSON.parse(stored.metadata_json);
+    assert.equal(meta.attribution, undefined);
+    assert.equal(meta.pipeline, "deploy-9");
+    const storedEnvelope = JSON.parse(stored.envelope_json);
+    assert.equal(storedEnvelope.links, undefined);
+    assert.equal(storedEnvelope.integrity.signed, false);
+    assert.match(storedEnvelope.integrity.content_hash, /^sha256:/);
+
+    const align = await agent.post(`/api/releases/${releaseId}/production-signals/align`).expect(200);
+    assert.equal(align.body.actualOutcome, "INCIDENT");
+    assert.equal(align.body.alignment, "MISS");
+    assert.ok(Array.isArray(align.body.observation_ids));
+    assert.equal(align.body.observation_ids.length, 1);
+
+    const listed = await agent.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    assert.ok(listed.body.observations[0].id);
+    assert.ok(listed.body.observations[0].created_at);
+    assert.equal(listed.body.observations[0].envelope.envelope_version, 1);
+    assert.equal(listed.body.observations[0].origin_class, "self_reported");
+    assert.equal(listed.body.observations[0].envelope.integrity.content_hash_valid, true);
+    assert.equal(listed.body.observations[0].envelope.provenance.actor_name, null);
+    assert.equal(listed.body.observations[0].links.release, `/releases?release=${releaseId}`);
+
+    const storedAfterGet = await queryOne(
+      "SELECT envelope_json FROM production_observations WHERE release_id = $1 AND signal_name = 'error_rate'",
+      [releaseId]
+    );
+    assert.equal(JSON.parse(storedAfterGet.envelope_json).provenance.actor_name.includes("@"), true);
+  });
+
+  it("preserves VCS scoring metadata, attaches a system-generated envelope, and records only scored observation ids", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_vcs_env");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-vcs-v1", accuracy: 95 });
+    const rel = await queryOne("SELECT commit_sha FROM releases WHERE id = $1", [releaseId]);
+
+    await agent
+      .put(`/api/workspaces/${ws}/vcs-integration`)
+      .send({ provider: "github", owner: "useverdikt", repo: "Verdikt", access_token: "ghp_test_token_123456" })
+      .expect(200);
+
+    const start = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+    const end = new Date(Date.now() + 90 * 60 * 1000).toISOString();
+    await run(
+      `INSERT INTO vcs_monitoring_windows
+        (release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end, window_minutes, status, created_at)
+       VALUES ($1, $2, $3, 290, $4, $5, 120, 'pending', $6)
+       ON CONFLICT (release_id) DO UPDATE SET monitoring_start = excluded.monitoring_start, monitoring_end = excluded.monitoring_end, status = 'pending', pr_number = 290`,
+      [releaseId, ws, rel.commit_sha, start, end, nowIso()]
+    );
+
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      if (u.includes("/pulls/290")) {
+        return { ok: true, status: 200, json: async () => ({ base: { ref: "main" } }) };
+      }
+      if (u.includes("/commits?")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ sha: "ffff1111", commit: { message: `hotfix: patch auth ${rel.commit_sha}` } }]
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    const windowRow = await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]);
+    assert.equal(await scanWindow(windowRow), "scanning");
+
+    const rows = await queryAll(
+      "SELECT id, signal_name, value, metadata_json, envelope_json FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
+      [releaseId]
+    );
+    assert.ok(rows.length >= 1);
+    const hotfix = rows.find((r) => r.signal_name === "vcs_hotfixes");
+    const meta = JSON.parse(hotfix.metadata_json);
+    assert.equal(meta.attribution, "confirmed");
+    assert.ok(meta.monitoring_start);
+    const envelope = JSON.parse(hotfix.envelope_json);
+    assert.equal(envelope.provenance.origin_class, "system_generated");
+    assert.equal(envelope.provenance.verdikt_authorship_verified, true);
+    assert.equal(envelope.provenance.provider_cryptographic_attestation, false);
+    assert.equal(envelope.provenance.origin_verifiable, false);
+    assert.equal(envelope.links, undefined);
+
+    const align = await queryOne("SELECT actual_outcome, observation_ids_json FROM outcome_alignments WHERE release_id = $1", [
+      releaseId
+    ]);
+    assert.equal(align.actual_outcome, "DEGRADED");
+    const ids = JSON.parse(align.observation_ids_json);
+    const scoredNames = rows.filter((r) => ids.map(String).includes(String(r.id))).map((r) => r.signal_name);
+    assert.ok(scoredNames.includes("vcs_hotfixes"));
+    const unconfirmed = rows.filter((r) => {
+      const rowMeta = JSON.parse(r.metadata_json || "{}");
+      return r.signal_name !== "vcs_investigating_prs" && rowMeta.attribution !== "confirmed";
+    });
+    for (const row of unconfirmed) {
+      assert.equal(ids.map(String).includes(String(row.id)), false);
+    }
+  });
+
+  it("reconstructs envelope_version 0 on GET without rewriting historical observations", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_legacy_get");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-legacy-v1", accuracy: 95 });
+    const ts = nowIso();
+    await run(
+      `INSERT INTO production_observations (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, created_at)
+       VALUES ($1, $2, 'accuracy', 93, $3, 'api_human', 'legacy-row', $3)`,
+      [releaseId, ws, ts]
+    );
+
+    const listed = await agent.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    const obs = listed.body.observations[0];
+    assert.equal(obs.signal_name, "accuracy");
+    assert.equal(Number(obs.value), 93);
+    assert.equal(obs.source, "api_human");
+    assert.equal(obs.envelope.envelope_version, 0);
+    assert.equal(obs.origin_class, "legacy_unspecified");
+    assert.equal(obs.envelope.legacy, true);
+    assert.equal(obs.envelope.envelope_status, "legacy");
+    assert.equal(obs.envelope.integrity.content_hash, null);
+    assert.equal(obs.envelope.integrity.content_hash_valid, null);
+    assert.ok(obs.links.release);
+
+    const raw = await queryOne(
+      "SELECT envelope_json, metadata_json FROM production_observations WHERE release_id = $1",
+      [releaseId]
+    );
+    assert.equal(raw.envelope_json, null);
+
+    const align = await agent.post(`/api/releases/${releaseId}/production-signals/align`).expect(200);
+    assert.equal(align.body.actualOutcome, "HEALTHY");
+    assert.equal(align.body.alignment, "CORRECT");
+    assert.equal(align.body.observation_ids.length, 1);
+    assert.equal(typeof align.body.observation_ids[0], "string");
+  });
+
+  it("does not change V1 scoring when envelope_json is stripped or hash verification fails", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_score_ab");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-score-ab", accuracy: 95 });
+    await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send(await productionIngestBody(releaseId, { error_rate: 7.2 }, { idempotency_key: `ab-${releaseId}` }))
+      .expect(200);
+
+    const withEnvelope = await agent.post(`/api/releases/${releaseId}/production-signals/align`).expect(200);
+    assert.equal(withEnvelope.body.actualOutcome, "INCIDENT");
+    assert.equal(withEnvelope.body.alignment, "MISS");
+
+    await run("UPDATE production_observations SET envelope_json = NULL WHERE release_id = $1", [releaseId]);
+    const withoutEnvelope = await agent.post(`/api/releases/${releaseId}/production-signals/align`).expect(200);
+    assert.equal(withoutEnvelope.body.actualOutcome, withEnvelope.body.actualOutcome);
+    assert.equal(withoutEnvelope.body.alignment, withEnvelope.body.alignment);
+    assert.deepEqual(withoutEnvelope.body.observation_ids, withEnvelope.body.observation_ids);
+
+    const listedLegacy = await agent.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    assert.equal(listedLegacy.body.observations[0].envelope.envelope_version, 0);
+
+    await run(
+      `UPDATE production_observations
+          SET envelope_json = $2
+        WHERE release_id = $1`,
+      [
+        releaseId,
+        JSON.stringify({
+          envelope_version: 1,
+          batch_id: "pobsb_tampered",
+          payload: { value: 0.1 },
+          integrity: { content_hash: "sha256:deadbeef", hash_alg: "sha256", signed: false }
+        })
+      ]
+    );
+    const tamperedGet = await agent.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    assert.equal(tamperedGet.body.observations[0].envelope.integrity.content_hash_valid, false);
+    assert.equal(tamperedGet.body.observations[0].envelope.envelope_status, "hash_mismatch");
+    const afterTamper = await agent.post(`/api/releases/${releaseId}/production-signals/align`).expect(200);
+    assert.equal(afterTamper.body.actualOutcome, "INCIDENT");
+    assert.equal(afterTamper.body.alignment, "MISS");
+  });
+
+  it("keeps corrupt and unknown stored envelopes distinct from historical V0 rows", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_corrupt_env");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-corrupt-v1", accuracy: 95 });
+    const ts = nowIso();
+    await run(
+      `INSERT INTO production_observations (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, created_at, envelope_json)
+       VALUES ($1, $2, 'accuracy', 93, $3, 'api_human', 'corrupt-row', $3, '{not-json')`,
+      [releaseId, ws, ts]
+    );
+    await run(
+      `INSERT INTO production_observations (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, created_at, envelope_json)
+       VALUES ($1, $2, 'safety', 96, $3, 'api_human', 'future-row', $3, $4)`,
+      [releaseId, ws, ts, JSON.stringify({ envelope_version: 2, batch_id: "pobsb_future" })]
+    );
+
+    const listed = await agent.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    const corrupt = listed.body.observations.find((row) => row.signal_name === "accuracy");
+    const unknown = listed.body.observations.find((row) => row.signal_name === "safety");
+    assert.equal(corrupt.envelope.envelope_status, "corrupt");
+    assert.equal(corrupt.envelope.legacy, false);
+    assert.notEqual(corrupt.envelope.envelope_version, 0);
+    assert.equal(unknown.envelope.envelope_status, "unsupported_version");
+    assert.equal(unknown.envelope.envelope_version, 2);
+
+    const align = await agent.post(`/api/releases/${releaseId}/production-signals/align`).expect(200);
+    assert.equal(align.body.actualOutcome, "HEALTHY");
+  });
+
+  it("redacts actor identity on GET for viewers and agent API keys", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_redact");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-redact-v1", accuracy: 95 });
+    await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send(await productionIngestBody(releaseId, { error_rate: 0.2 }, { idempotency_key: `redact-${releaseId}` }))
+      .expect(200);
+
+    const humanGet = await agent.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    assert.equal(humanGet.body.observations[0].envelope.provenance.actor_name, null);
+    assert.ok(humanGet.body.observations[0].envelope.provenance.actor_id);
+    assert.equal(humanGet.body.observations[0].envelope.integrity.content_hash_valid, true);
+
+    const key = (await agent.post(`/api/workspaces/${ws}/api-keys`).send({ name: "obs-reader" }).expect(201)).body.api_key;
+    const agentGet = await request(app)
+      .get(`/api/releases/${releaseId}/production-signals`)
+      .set("Authorization", `Bearer ${key}`)
+      .expect(200);
+    assert.equal(agentGet.body.observations[0].envelope.provenance.actor_id, null);
+    assert.equal(agentGet.body.observations[0].envelope.provenance.actor_name, null);
+    assert.equal(agentGet.body.observations[0].envelope.integrity.content_hash_valid, true);
+
+    const me = await agent.get("/api/auth/me").expect(200);
+    await setUserRole(me.body.user.id, ws, "engineer");
+    const engineerGet = await agent.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    assert.equal(engineerGet.body.observations[0].envelope.provenance.actor_id, null);
+    assert.equal(engineerGet.body.observations[0].envelope.provenance.actor_name, null);
+    assert.equal(engineerGet.body.observations[0].envelope.integrity.content_hash_valid, true);
+
+    await setUserRole(me.body.user.id, ws, "viewer");
+    const viewerGet = await agent.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    assert.equal(viewerGet.body.observations[0].envelope.provenance.actor_id, null);
+    assert.equal(viewerGet.body.observations[0].envelope.provenance.actor_name, null);
+    assert.equal(viewerGet.body.observations[0].envelope.integrity.content_hash_valid, true);
+  });
+
+  it("serialises concurrent ingestion and concurrent first-time alignments", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_align_lock");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-align-lock", accuracy: 95 });
+    const bodyA = await productionIngestBody(releaseId, { error_rate: 0.2 }, { idempotency_key: `lock-a-${releaseId}` });
+    const bodyB = await productionIngestBody(releaseId, { accuracy: 93 }, { idempotency_key: `lock-b-${releaseId}` });
+
+    const [first, second] = await Promise.all([
+      agent.post(`/api/releases/${releaseId}/production-signals`).send(bodyA),
+      agent.post(`/api/releases/${releaseId}/production-signals`).send(bodyB)
+    ]);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+
+    const afterIngest = await queryOne(
+      "SELECT actual_outcome, observation_ids_json FROM outcome_alignments WHERE release_id = $1",
+      [releaseId]
+    );
+    const ingestIds = JSON.parse(afterIngest.observation_ids_json);
+    assert.equal(ingestIds.length, 2);
+    assert.equal(afterIngest.actual_outcome, "HEALTHY");
+
+    const releaseB = await createVerdictedRelease(agent, ws, { version: "v2-align-first", accuracy: 95 });
+    const ts = nowIso();
+    await run(
+      `INSERT INTO production_observations (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, created_at)
+       VALUES ($1, $2, 'accuracy', 93, $3, 'api_human', 'first-a', $3),
+              ($1, $2, 'safety', 96, $3, 'api_human', 'first-b', $3)`,
+      [releaseB, ws, ts]
+    );
+    const [alignA, alignB] = await Promise.all([
+      agent.post(`/api/releases/${releaseB}/production-signals/align`),
+      agent.post(`/api/releases/${releaseB}/production-signals/align`)
+    ]);
+    assert.equal(alignA.status, 200);
+    assert.equal(alignB.status, 200);
+    assert.equal(alignA.body.actualOutcome, "HEALTHY");
+    assert.equal(alignB.body.actualOutcome, "HEALTHY");
+    assert.equal(alignA.body.observation_ids.length, 2);
+    assert.deepEqual(alignA.body.observation_ids, alignB.body.observation_ids);
+
+    const stored = await queryOne("SELECT observation_ids_json, actual_outcome FROM outcome_alignments WHERE release_id = $1", [
+      releaseB
+    ]);
+    assert.equal(stored.actual_outcome, "HEALTHY");
+    assert.equal(JSON.parse(stored.observation_ids_json).length, 2);
+  });
+
+  it("returns the original batch identity on duplicate POST without rewriting the observation", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_dup_env");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-dup-v1", accuracy: 95 });
+    const body = await productionIngestBody(releaseId, { error_rate: 0.4 }, { idempotency_key: `dup-${releaseId}` });
+    const first = await agent.post(`/api/releases/${releaseId}/production-signals`).send(body).expect(200);
+    const replay = await agent.post(`/api/releases/${releaseId}/production-signals`).send(body).expect(409);
+    assert.equal(replay.body.error, "duplicate_request");
+    assert.equal(replay.body.details.batch_id, first.body.batch_id);
+    assert.equal(replay.body.details.envelopes[0].envelope.batch_id, first.body.batch_id);
+    assert.equal(
+      replay.body.details.envelopes[0].envelope.integrity.content_hash,
+      first.body.envelopes[0].envelope.integrity.content_hash
+    );
+
+    const rows = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [releaseId]);
+    assert.equal(rows.length, 1);
+  });
+
+  it("returns 409 with the original batch identity for concurrent duplicate POSTs", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_dup_conc");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-dup-conc", accuracy: 95 });
+    const body = await productionIngestBody(releaseId, { error_rate: 0.4 }, { idempotency_key: `dup-conc-${releaseId}` });
+
+    const responses = await withTimeout(
+      Promise.all([
+        agent.post(`/api/releases/${releaseId}/production-signals`).send(body),
+        agent.post(`/api/releases/${releaseId}/production-signals`).send(body),
+        agent.post(`/api/releases/${releaseId}/production-signals`).send(body)
+      ]),
+      15000,
+      "concurrent duplicate POST"
+    );
+    const statuses = responses.map((res) => res.status).sort();
+    assert.deepEqual(statuses, [200, 409, 409]);
+    const winner = responses.find((res) => res.status === 200);
+    const duplicates = responses.filter((res) => res.status === 409);
+    assert.ok(winner.body.batch_id);
+    for (const dup of duplicates) {
+      assert.equal(dup.body.error, "duplicate_request");
+      assert.equal(dup.body.details.batch_id, winner.body.batch_id);
+      assert.equal(dup.body.details.envelopes[0].envelope.batch_id, winner.body.batch_id);
+      assert.equal(
+        dup.body.details.envelopes[0].envelope.integrity.content_hash,
+        winner.body.envelopes[0].envelope.integrity.content_hash
+      );
+      assert.equal(JSON.stringify(dup.body).includes("current transaction is aborted"), false);
+    }
+    const rows = await queryAll("SELECT id, batch_id FROM production_observations WHERE release_id = $1", [releaseId]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].batch_id, winner.body.batch_id);
+  });
+
+  it("does not deadlock concurrent live alignment and multi-release workspace recalculation", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_lock_order");
+    const releaseA = await createVerdictedRelease(agent, ws, { version: "v2-lock-a", accuracy: 95 });
+    const releaseB = await createVerdictedRelease(agent, ws, { version: "v2-lock-b", accuracy: 95 });
+    await agent
+      .post(`/api/releases/${releaseA}/production-signals`)
+      .send(await productionIngestBody(releaseA, { error_rate: 0.2 }, { idempotency_key: `lock-a-${releaseA}` }))
+      .expect(200);
+    await agent
+      .post(`/api/releases/${releaseB}/production-signals`)
+      .send(await productionIngestBody(releaseB, { accuracy: 93 }, { idempotency_key: `lock-b-${releaseB}` }))
+      .expect(200);
+
+    let liveDuringHold;
+    await withTimeout(
+      transaction(async (tx) => {
+        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [ws]);
+        await tx.queryAll("SELECT release_id FROM outcome_alignments WHERE workspace_id = $1 FOR UPDATE", [ws]);
+        liveDuringHold = computeOutcomeAlignment(releaseA, ws);
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`prod_align:${releaseA}`]);
+      }),
+      10000,
+      "workspace lock hold with live alignment"
+    );
+    const heldLive = await withTimeout(liveDuringHold, 10000, "live alignment after lock hold");
+    assert.equal(heldLive.actualOutcome, "HEALTHY");
+
+    const [recalc, alignA, alignB] = await withTimeout(
+      Promise.all([
+        recomputeWorkspaceProductionAlignments(ws, { updateVcsWindowLabels: false }),
+        computeOutcomeAlignment(releaseA, ws),
+        agent.post(`/api/releases/${releaseB}/production-signals/align`)
+      ]),
+      15000,
+      "concurrent recalculation and alignment"
+    );
+    assert.ok(recalc);
+    assert.equal(alignA.actualOutcome, "HEALTHY");
+    assert.equal(alignB.status, 200);
+    assert.equal(alignB.body.actualOutcome, "HEALTHY");
+  });
+
+  it("returns alignment_compute_failed after observations are recorded when alignment cannot complete", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_align_fail");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-align-fail", accuracy: 95 });
+    await run(`
+      CREATE OR REPLACE FUNCTION verdikt_test_fail_align() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'forced alignment failure';
+      END;
+      $$ LANGUAGE plpgsql
+    `);
+    await run(`
+      CREATE TRIGGER verdikt_test_fail_align
+      BEFORE INSERT OR UPDATE ON outcome_alignments
+      FOR EACH ROW EXECUTE PROCEDURE verdikt_test_fail_align()
+    `);
+    try {
+      const failed = await agent
+        .post(`/api/releases/${releaseId}/production-signals`)
+        .send(await productionIngestBody(releaseId, { error_rate: 0.2 }, { idempotency_key: `align-fail-${releaseId}` }));
+      assert.equal(failed.status, 500);
+      assert.equal(failed.body.error, "alignment_compute_failed");
+      assert.equal(failed.body.details.release_id, releaseId);
+      assert.deepEqual(failed.body.details.inserted, ["error_rate"]);
+      const stored = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [releaseId]);
+      assert.equal(stored.length, 1);
+    } finally {
+      await run("DROP TRIGGER IF EXISTS verdikt_test_fail_align ON outcome_alignments");
+      await run("DROP FUNCTION IF EXISTS verdikt_test_fail_align()");
+    }
+  });
+
+  it("does not present tampered integrity metadata as a verified envelope", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_integrity_meta");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-integrity-meta", accuracy: 95 });
+    await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send(await productionIngestBody(releaseId, { error_rate: 0.2 }, { idempotency_key: `meta-${releaseId}` }))
+      .expect(200);
+
+    const stored = await queryOne("SELECT envelope_json FROM production_observations WHERE release_id = $1", [releaseId]);
+    const envelope = JSON.parse(stored.envelope_json);
+    envelope.integrity.signed = true;
+    envelope.integrity.hash_alg = "md5";
+    await run("UPDATE production_observations SET envelope_json = $2 WHERE release_id = $1", [
+      releaseId,
+      JSON.stringify(envelope)
+    ]);
+
+    const listed = await agent.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    assert.equal(listed.body.observations[0].envelope.integrity.content_hash_valid, false);
+    assert.equal(listed.body.observations[0].envelope.envelope_status, "hash_mismatch");
+    assert.notEqual(listed.body.observations[0].envelope.envelope_status, "ok");
+    assert.equal(listed.body.observations[0].envelope.integrity.signed, false);
+    assert.equal(listed.body.observations[0].envelope.integrity.hash_alg, null);
+    assert.notEqual(listed.body.observations[0].envelope.integrity.signed, true);
+    assert.notEqual(listed.body.observations[0].envelope.integrity.hash_alg, "md5");
+  });
+
+  it("redacts actor identity for internal cross-workspace readers", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_xws_owner");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-xws-v1", accuracy: 95 });
+    await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send(await productionIngestBody(releaseId, { error_rate: 0.2 }, { idempotency_key: `xws-${releaseId}` }))
+      .expect(200);
+
+    const ownerGet = await agent.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    assert.ok(ownerGet.body.observations[0].envelope.provenance.actor_id);
+
+    const internalEmail = `ops_${crypto.randomBytes(4).toString("hex")}@internal.test`;
+    const internal = request.agent(app);
+    await internal.post("/api/auth/register").send({ email: internalEmail, password: "password123", name: "Ops" }).expect(200);
+    await internal.post("/api/auth/login").send({ email: internalEmail, password: "password123" }).expect(200);
+    const internalGet = await internal.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    assert.equal(internalGet.body.observations[0].envelope.provenance.actor_id, null);
+    assert.equal(internalGet.body.observations[0].envelope.provenance.actor_name, null);
+    assert.equal(internalGet.body.observations[0].envelope.integrity.content_hash_valid, true);
+  });
+
+  it("treats empty-string envelope_json as corrupt on GET rather than legacy V0", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_empty_env");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-empty-env", accuracy: 95 });
+    const ts = nowIso();
+    await run(
+      `INSERT INTO production_observations (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, created_at, envelope_json)
+       VALUES ($1, $2, 'accuracy', 93, $3, 'api_human', 'empty-row', $3, '')`,
+      [releaseId, ws, ts]
+    );
+
+    const listed = await agent.get(`/api/releases/${releaseId}/production-signals`).expect(200);
+    assert.equal(listed.body.observations[0].envelope.envelope_status, "corrupt");
+    assert.equal(listed.body.observations[0].envelope.legacy, false);
+    assert.notEqual(listed.body.observations[0].envelope.envelope_version, 0);
+    const raw = await queryOne("SELECT envelope_json FROM production_observations WHERE release_id = $1", [releaseId]);
+    assert.equal(raw.envelope_json, "");
+  });
+
+  it("recovers closed-window VCS alignment on duplicate retry after a failed alignment", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_vcs_align_retry");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-vcs-align-retry", accuracy: 95 });
+    await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send(await productionIngestBody(releaseId, { error_rate: 0.2 }, { idempotency_key: `healthy-${releaseId}` }))
+      .expect(200);
+    const before = await queryOne("SELECT actual_outcome, alignment FROM outcome_alignments WHERE release_id = $1", [
+      releaseId
+    ]);
+    assert.equal(before.actual_outcome, "HEALTHY");
+    assert.equal(before.alignment, "CORRECT");
+
+    const rel = await queryOne("SELECT commit_sha FROM releases WHERE id = $1", [releaseId]);
+    await agent
+      .put(`/api/workspaces/${ws}/vcs-integration`)
+      .send({ provider: "github", owner: "useverdikt", repo: "Verdikt", access_token: "ghp_test_token_123456" })
+      .expect(200);
+    const start = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+    const end = new Date(Date.now() - 60 * 1000).toISOString();
+    await run(
+      `INSERT INTO vcs_monitoring_windows
+        (release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end, window_minutes, status, created_at, scan_count)
+       VALUES ($1, $2, $3, 290, $4, $5, 120, 'scanning', $6, 0)
+       ON CONFLICT (release_id) DO UPDATE SET monitoring_start = excluded.monitoring_start, monitoring_end = excluded.monitoring_end, status = 'scanning', scan_count = 0, pr_number = 290`,
+      [releaseId, ws, rel.commit_sha, start, end, nowIso()]
+    );
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      if (u.includes("/pulls/290")) {
+        return { ok: true, status: 200, json: async () => ({ base: { ref: "main" } }) };
+      }
+      if (u.includes("/commits?")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ sha: "abcd1111", commit: { message: `Revert leak ${rel.commit_sha}` } }]
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    await run(`
+      CREATE OR REPLACE FUNCTION verdikt_test_fail_align() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'forced alignment failure';
+      END;
+      $$ LANGUAGE plpgsql
+    `);
+    await run(`
+      CREATE TRIGGER verdikt_test_fail_align
+      BEFORE INSERT OR UPDATE ON outcome_alignments
+      FOR EACH ROW EXECUTE PROCEDURE verdikt_test_fail_align()
+    `);
+
+    try {
+      const windowRow = await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]);
+      await assert.rejects(() => scanWindow(windowRow), /alignment_compute_failed/);
+      const afterFail = await queryOne(
+        "SELECT status, scan_count FROM vcs_monitoring_windows WHERE release_id = $1",
+        [releaseId]
+      );
+      assert.equal(afterFail.status, "scanning");
+      assert.equal(Number(afterFail.scan_count), 0);
+      const stale = await queryOne("SELECT actual_outcome, alignment FROM outcome_alignments WHERE release_id = $1", [
+        releaseId
+      ]);
+      assert.equal(stale.actual_outcome, "HEALTHY");
+      assert.equal(stale.alignment, "CORRECT");
+      const inserted = await queryAll(
+        "SELECT id, signal_name, idempotency_key FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
+        [releaseId]
+      );
+      assert.ok(inserted.some((row) => row.signal_name === "vcs_reverts" && Number(row.id) > 0));
+      const observationCount = inserted.length;
+
+      await assert.rejects(
+        async () => scanWindow(await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId])),
+        /alignment_compute_failed/
+      );
+      const afterFailedRetry = await queryOne(
+        "SELECT status, scan_count FROM vcs_monitoring_windows WHERE release_id = $1",
+        [releaseId]
+      );
+      assert.equal(afterFailedRetry.status, "scanning");
+      assert.notEqual(afterFailedRetry.status, "complete");
+      const stillStale = await queryOne("SELECT actual_outcome, alignment FROM outcome_alignments WHERE release_id = $1", [
+        releaseId
+      ]);
+      assert.equal(stillStale.actual_outcome, "HEALTHY");
+      const afterFailedRetryRows = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [
+        releaseId
+      ]);
+      assert.equal(afterFailedRetryRows.length, observationCount);
+
+      await run("DROP TRIGGER IF EXISTS verdikt_test_fail_align ON outcome_alignments");
+      const retryStatus = await scanWindow(
+        await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId])
+      );
+      assert.equal(retryStatus, "complete");
+      const afterRetry = await queryOne(
+        "SELECT status, inferred_outcome FROM vcs_monitoring_windows WHERE release_id = $1",
+        [releaseId]
+      );
+      assert.equal(afterRetry.status, "complete");
+      assert.equal(afterRetry.inferred_outcome, "INCIDENT");
+      const recovered = await queryOne(
+        "SELECT actual_outcome, alignment, observation_ids_json FROM outcome_alignments WHERE release_id = $1",
+        [releaseId]
+      );
+      assert.equal(recovered.actual_outcome, "INCIDENT");
+      assert.equal(recovered.alignment, "MISS");
+      const recoveredIds = JSON.parse(recovered.observation_ids_json);
+      const revert = inserted.find((row) => row.signal_name === "vcs_reverts");
+      assert.ok(recoveredIds.map(String).includes(String(revert.id)));
+      const afterRetryRows = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [releaseId]);
+      assert.equal(afterRetryRows.length, observationCount);
+
+      const repeated = await scanWindow(
+        await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId])
+      );
+      assert.equal(repeated, "complete");
+      const afterRepeat = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [releaseId]);
+      assert.equal(afterRepeat.length, observationCount);
+      const stillIncident = await queryOne("SELECT actual_outcome, alignment FROM outcome_alignments WHERE release_id = $1", [
+        releaseId
+      ]);
+      assert.equal(stillIncident.actual_outcome, "INCIDENT");
+      assert.equal(stillIncident.alignment, "MISS");
+    } finally {
+      await run("DROP TRIGGER IF EXISTS verdikt_test_fail_align ON outcome_alignments");
+      await run("DROP FUNCTION IF EXISTS verdikt_test_fail_align()");
+    }
+  });
+
+  it("recovers closed-window alignment when a retry sees a successful empty provider response", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_vcs_empty_retry");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-vcs-empty-retry", accuracy: 95 });
+    await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send(await productionIngestBody(releaseId, { error_rate: 0.2 }, { idempotency_key: `healthy-empty-${releaseId}` }))
+      .expect(200);
+
+    const rel = await queryOne("SELECT commit_sha FROM releases WHERE id = $1", [releaseId]);
+    await agent
+      .put(`/api/workspaces/${ws}/vcs-integration`)
+      .send({ provider: "github", owner: "useverdikt", repo: "Verdikt", access_token: "ghp_test_token_123456" })
+      .expect(200);
+    const start = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+    const end = new Date(Date.now() - 60 * 1000).toISOString();
+    await run(
+      `INSERT INTO vcs_monitoring_windows
+        (release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end, window_minutes, status, created_at, scan_count)
+       VALUES ($1, $2, $3, 291, $4, $5, 120, 'scanning', $6, 0)
+       ON CONFLICT (release_id) DO UPDATE SET monitoring_start = excluded.monitoring_start, monitoring_end = excluded.monitoring_end, status = 'scanning', scan_count = 0, pr_number = 291`,
+      [releaseId, ws, rel.commit_sha, start, end, nowIso()]
+    );
+
+    let providerMode = "revert";
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      if (u.includes("/pulls/291")) {
+        return { ok: true, status: 200, json: async () => ({ base: { ref: "main" } }) };
+      }
+      if (u.includes("/commits?") && providerMode === "revert") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ sha: "abcd2222", commit: { message: `Revert leak ${rel.commit_sha}` } }]
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    await run(`
+      CREATE OR REPLACE FUNCTION verdikt_test_fail_align() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'forced alignment failure';
+      END;
+      $$ LANGUAGE plpgsql
+    `);
+    await run(`
+      CREATE TRIGGER verdikt_test_fail_align
+      BEFORE INSERT OR UPDATE ON outcome_alignments
+      FOR EACH ROW EXECUTE PROCEDURE verdikt_test_fail_align()
+    `);
+
+    try {
+      await assert.rejects(
+        async () => scanWindow(await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId])),
+        /alignment_compute_failed/
+      );
+      const afterFail = await queryOne(
+        "SELECT status, scan_count FROM vcs_monitoring_windows WHERE release_id = $1",
+        [releaseId]
+      );
+      assert.equal(afterFail.status, "scanning");
+      const stored = await queryAll(
+        "SELECT id, signal_name FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
+        [releaseId]
+      );
+      assert.ok(stored.some((row) => row.signal_name === "vcs_reverts"));
+      const observationCount = stored.length;
+      assert.equal(await alignmentNeedsObservationRecompute(releaseId), true);
+
+      providerMode = "empty";
+      await assert.rejects(
+        async () => scanWindow(await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId])),
+        /alignment_compute_failed/
+      );
+      const afterEmptyFail = await queryOne(
+        "SELECT status FROM vcs_monitoring_windows WHERE release_id = $1",
+        [releaseId]
+      );
+      assert.equal(afterEmptyFail.status, "scanning");
+      const stillStale = await queryOne("SELECT actual_outcome, alignment FROM outcome_alignments WHERE release_id = $1", [
+        releaseId
+      ]);
+      assert.equal(stillStale.actual_outcome, "HEALTHY");
+      assert.equal(stillStale.alignment, "CORRECT");
+
+      await run("DROP TRIGGER IF EXISTS verdikt_test_fail_align ON outcome_alignments");
+      const retryStatus = await scanWindow(
+        await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId])
+      );
+      assert.equal(retryStatus, "complete");
+      const recovered = await queryOne(
+        "SELECT actual_outcome, alignment, observation_ids_json FROM outcome_alignments WHERE release_id = $1",
+        [releaseId]
+      );
+      assert.equal(recovered.actual_outcome, "INCIDENT");
+      assert.equal(recovered.alignment, "MISS");
+      const recoveredWindow = await queryOne(
+        "SELECT status, inferred_outcome, inferred_signals_json FROM vcs_monitoring_windows WHERE release_id = $1",
+        [releaseId]
+      );
+      assert.equal(recoveredWindow.status, "complete");
+      assert.equal(recoveredWindow.inferred_outcome, "INCIDENT");
+      assert.notEqual(recoveredWindow.inferred_outcome, "NO_INCIDENT_FOUND");
+      assert.equal(Number(JSON.parse(recoveredWindow.inferred_signals_json).vcs_reverts), 1);
+      const revert = stored.find((row) => row.signal_name === "vcs_reverts");
+      assert.ok(JSON.parse(recovered.observation_ids_json).map(String).includes(String(revert.id)));
+      assert.equal(await alignmentNeedsObservationRecompute(releaseId), false);
+      const afterRetryRows = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [releaseId]);
+      assert.equal(afterRetryRows.length, observationCount);
+
+      const repeated = await scanWindow(
+        await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId])
+      );
+      assert.equal(repeated, "complete");
+      const afterRepeatRows = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [releaseId]);
+      assert.equal(afterRepeatRows.length, observationCount);
+      const stillIncident = await queryOne("SELECT actual_outcome, alignment FROM outcome_alignments WHERE release_id = $1", [
+        releaseId
+      ]);
+      assert.equal(stillIncident.actual_outcome, "INCIDENT");
+      assert.equal(stillIncident.alignment, "MISS");
+      const stillIncidentWindow = await queryOne(
+        "SELECT inferred_outcome FROM vcs_monitoring_windows WHERE release_id = $1",
+        [releaseId]
+      );
+      assert.equal(stillIncidentWindow.inferred_outcome, "INCIDENT");
+    } finally {
+      await run("DROP TRIGGER IF EXISTS verdikt_test_fail_align ON outcome_alignments");
+      await run("DROP FUNCTION IF EXISTS verdikt_test_fail_align()");
+    }
+  });
+
+  it("treats timestamp-equal observations as stale when eligible IDs are missing from alignment", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_ts_equal");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-ts-equal", accuracy: 95 });
+    await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send(await productionIngestBody(releaseId, { error_rate: 0.2 }, { idempotency_key: `healthy-ts-${releaseId}` }))
+      .expect(200);
+
+    const rel = await queryOne("SELECT commit_sha FROM releases WHERE id = $1", [releaseId]);
+    await agent
+      .put(`/api/workspaces/${ws}/vcs-integration`)
+      .send({ provider: "github", owner: "useverdikt", repo: "Verdikt", access_token: "ghp_test_token_123456" })
+      .expect(200);
+    const start = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+    const end = new Date(Date.now() - 60 * 1000).toISOString();
+    await run(
+      `INSERT INTO vcs_monitoring_windows
+        (release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end, window_minutes, status, created_at, scan_count)
+       VALUES ($1, $2, $3, 292, $4, $5, 120, 'scanning', $6, 0)
+       ON CONFLICT (release_id) DO UPDATE SET monitoring_start = excluded.monitoring_start, monitoring_end = excluded.monitoring_end, status = 'scanning', scan_count = 0, pr_number = 292`,
+      [releaseId, ws, rel.commit_sha, start, end, nowIso()]
+    );
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      if (u.includes("/pulls/292")) {
+        return { ok: true, status: 200, json: async () => ({ base: { ref: "main" } }) };
+      }
+      if (u.includes("/commits?")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ sha: "abcd3333", commit: { message: `Revert leak ${rel.commit_sha}` } }]
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    await run(`
+      CREATE OR REPLACE FUNCTION verdikt_test_fail_align() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'forced alignment failure';
+      END;
+      $$ LANGUAGE plpgsql
+    `);
+    await run(`
+      CREATE TRIGGER verdikt_test_fail_align
+      BEFORE INSERT OR UPDATE ON outcome_alignments
+      FOR EACH ROW EXECUTE PROCEDURE verdikt_test_fail_align()
+    `);
+
+    try {
+      await assert.rejects(
+        async () => scanWindow(await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId])),
+        /alignment_compute_failed/
+      );
+      const align = await queryOne("SELECT updated_at, actual_outcome FROM outcome_alignments WHERE release_id = $1", [
+        releaseId
+      ]);
+      assert.equal(align.actual_outcome, "HEALTHY");
+      const alignedAt =
+        align.updated_at instanceof Date ? align.updated_at.toISOString() : new Date(align.updated_at).toISOString();
+      await run("UPDATE production_observations SET created_at = $2 WHERE release_id = $1", [releaseId, alignedAt]);
+      assert.equal(await alignmentNeedsObservationRecompute(releaseId), true);
+
+      await run("DROP TRIGGER IF EXISTS verdikt_test_fail_align ON outcome_alignments");
+      const retryStatus = await scanWindow(
+        await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId])
+      );
+      assert.equal(retryStatus, "complete");
+      const recovered = await queryOne(
+        "SELECT actual_outcome, alignment, observation_ids_json FROM outcome_alignments WHERE release_id = $1",
+        [releaseId]
+      );
+      assert.equal(recovered.actual_outcome, "INCIDENT");
+      assert.equal(recovered.alignment, "MISS");
+      const revert = await queryOne(
+        "SELECT id FROM production_observations WHERE release_id = $1 AND signal_name = 'vcs_reverts'",
+        [releaseId]
+      );
+      assert.ok(JSON.parse(recovered.observation_ids_json).map(String).includes(String(revert.id)));
+      assert.equal(await alignmentNeedsObservationRecompute(releaseId), false);
+    } finally {
+      await run("DROP TRIGGER IF EXISTS verdikt_test_fail_align ON outcome_alignments");
+      await run("DROP FUNCTION IF EXISTS verdikt_test_fail_align()");
+    }
+  });
+
+  it("does not treat a concurrent eligible insert as current alignment", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_conc_insert");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-conc-insert", accuracy: 95 });
+    const body = await productionIngestBody(releaseId, { error_rate: 0.2 }, { idempotency_key: `healthy-conc-${releaseId}` });
+    await agent.post(`/api/releases/${releaseId}/production-signals`).send(body).expect(200);
+    const before = await queryOne(
+      "SELECT actual_outcome, alignment, updated_at, observation_ids_json FROM outcome_alignments WHERE release_id = $1",
+      [releaseId]
+    );
+    assert.equal(before.actual_outcome, "HEALTHY");
+    const alignedIds = JSON.parse(before.observation_ids_json).map(String);
+
+    const rel = await queryOne("SELECT commit_sha, verdict_issued_at FROM releases WHERE id = $1", [releaseId]);
+    const alignedAt =
+      before.updated_at instanceof Date ? before.updated_at.toISOString() : new Date(before.updated_at).toISOString();
+    await run(
+      `INSERT INTO production_observations
+        (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, created_at)
+       VALUES ($1, $2, 'error_rate', 7.2, $3, 'api_human', $4, $5)`,
+      [releaseId, ws, rel.verdict_issued_at || alignedAt, `conc-insert-${releaseId}`, alignedAt]
+    );
+    await run(
+      `INSERT INTO production_observations
+        (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, metadata_json, created_at)
+       VALUES ($1, $2, 'vcs_reverts', 1, $3, 'vcs_inference', $4, $5, $6)`,
+      [
+        releaseId,
+        ws,
+        rel.verdict_issued_at || alignedAt,
+        `ineligible-vcs-${releaseId}`,
+        JSON.stringify({ findings_summary: "historical" }),
+        alignedAt
+      ]
+    );
+
+    assert.equal(await alignmentNeedsObservationRecompute(releaseId), true);
+    const replay = await agent.post(`/api/releases/${releaseId}/production-signals`).send(body).expect(409);
+    assert.equal(replay.body.error, "duplicate_request");
+    const recovered = await queryOne(
+      "SELECT actual_outcome, alignment, observation_ids_json FROM outcome_alignments WHERE release_id = $1",
+      [releaseId]
+    );
+    assert.equal(recovered.actual_outcome, "INCIDENT");
+    assert.equal(recovered.alignment, "MISS");
+    const recoveredIds = JSON.parse(recovered.observation_ids_json).map(String);
+    const inserted = await queryOne(
+      "SELECT id FROM production_observations WHERE release_id = $1 AND idempotency_key = $2",
+      [releaseId, `conc-insert-${releaseId}`]
+    );
+    const ineligible = await queryOne(
+      "SELECT id FROM production_observations WHERE release_id = $1 AND idempotency_key = $2",
+      [releaseId, `ineligible-vcs-${releaseId}`]
+    );
+    assert.ok(recoveredIds.includes(String(inserted.id)));
+    assert.equal(recoveredIds.includes(String(ineligible.id)), false);
+    assert.ok(alignedIds.every((id) => recoveredIds.includes(id)));
+    assert.equal(await alignmentNeedsObservationRecompute(releaseId), false);
+
+    const rows = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [releaseId]);
+    const secondReplay = await agent.post(`/api/releases/${releaseId}/production-signals`).send(body).expect(409);
+    assert.equal(secondReplay.body.error, "duplicate_request");
+    const afterRepeat = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [releaseId]);
+    assert.equal(afterRepeat.length, rows.length);
+  });
+
+  it("recovers HTTP alignment on duplicate POST after alignment_compute_failed", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_http_align_retry");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-http-align-retry", accuracy: 95 });
+    const body = await productionIngestBody(releaseId, { error_rate: 7.2 }, { idempotency_key: `http-retry-${releaseId}` });
+
+    await run(`
+      CREATE OR REPLACE FUNCTION verdikt_test_fail_align() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'forced alignment failure';
+      END;
+      $$ LANGUAGE plpgsql
+    `);
+    await run(`
+      CREATE TRIGGER verdikt_test_fail_align
+      BEFORE INSERT OR UPDATE ON outcome_alignments
+      FOR EACH ROW EXECUTE PROCEDURE verdikt_test_fail_align()
+    `);
+
+    try {
+      const failed = await agent.post(`/api/releases/${releaseId}/production-signals`).send(body);
+      assert.equal(failed.status, 500);
+      assert.equal(failed.body.error, "alignment_compute_failed");
+      const stored = await queryAll("SELECT id, batch_id FROM production_observations WHERE release_id = $1", [releaseId]);
+      assert.equal(stored.length, 1);
+      assert.equal(await alignmentNeedsObservationRecompute(releaseId), true);
+
+      const retryFail = await agent.post(`/api/releases/${releaseId}/production-signals`).send(body);
+      assert.equal(retryFail.status, 500);
+      assert.equal(retryFail.body.error, "alignment_compute_failed");
+      const stillMissing = await queryOne("SELECT release_id FROM outcome_alignments WHERE release_id = $1", [releaseId]);
+      assert.equal(stillMissing, undefined);
+
+      await run("DROP TRIGGER IF EXISTS verdikt_test_fail_align ON outcome_alignments");
+      const recovered = await agent.post(`/api/releases/${releaseId}/production-signals`).send(body).expect(409);
+      assert.equal(recovered.body.error, "duplicate_request");
+      assert.equal(recovered.body.details.batch_id, stored[0].batch_id);
+      const alignment = await queryOne(
+        "SELECT actual_outcome, alignment, observation_ids_json FROM outcome_alignments WHERE release_id = $1",
+        [releaseId]
+      );
+      assert.equal(alignment.actual_outcome, "INCIDENT");
+      assert.equal(alignment.alignment, "MISS");
+      assert.ok(JSON.parse(alignment.observation_ids_json).map(String).includes(String(stored[0].id)));
+      const after = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [releaseId]);
+      assert.equal(after.length, 1);
+    } finally {
+      await run("DROP TRIGGER IF EXISTS verdikt_test_fail_align ON outcome_alignments");
+      await run("DROP FUNCTION IF EXISTS verdikt_test_fail_align()");
+    }
+  });
+
+  it("does not create an alignment on silent close when only ineligible historical VCS rows exist", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_silent_ineligible");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-silent-ineligible", accuracy: 95 });
+    const rel = await queryOne("SELECT commit_sha, verdict_issued_at FROM releases WHERE id = $1", [releaseId]);
+    await run(
+      `INSERT INTO production_observations
+        (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, metadata_json, created_at)
+       VALUES ($1, $2, 'vcs_reverts', 1, $3, 'vcs_inference', $4, $5, $6)`,
+      [
+        releaseId,
+        ws,
+        rel.verdict_issued_at,
+        `historical-ineligible-${releaseId}`,
+        JSON.stringify({ findings_summary: "historical" }),
+        nowIso()
+      ]
+    );
+    await agent
+      .put(`/api/workspaces/${ws}/vcs-integration`)
+      .send({ provider: "github", owner: "useverdikt", repo: "Verdikt", access_token: "ghp_test_token_123456" })
+      .expect(200);
+    const start = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+    const end = new Date(Date.now() - 60 * 1000).toISOString();
+    await run(
+      `INSERT INTO vcs_monitoring_windows
+        (release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end, window_minutes, status, created_at)
+       VALUES ($1, $2, $3, NULL, $4, $5, 120, 'pending', $6)
+       ON CONFLICT (release_id) DO UPDATE SET monitoring_start = excluded.monitoring_start, monitoring_end = excluded.monitoring_end, status = 'pending'`,
+      [releaseId, ws, rel.commit_sha, start, end, nowIso()]
+    );
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    assert.equal(await alignmentNeedsObservationRecompute(releaseId), false);
+    const status = await scanWindow(await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]));
+    assert.equal(status, "complete");
+    const win = await queryOne("SELECT inferred_outcome FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]);
+    assert.equal(win.inferred_outcome, "NO_INCIDENT_FOUND");
+    const obs = await queryAll("SELECT id FROM production_observations WHERE release_id = $1", [releaseId]);
+    assert.equal(obs.length, 1);
+    const alignment = await queryOne("SELECT release_id FROM outcome_alignments WHERE release_id = $1", [releaseId]);
+    assert.equal(alignment, undefined);
+  });
+
+  it("keeps a silent VCS window NO_INCIDENT_FOUND when only runtime observations produced alignment", async () => {
+    const { agent, ws } = await registerWorkspace(app, "v2_silent_runtime");
+    const releaseId = await createVerdictedRelease(agent, ws, { version: "v2-silent-runtime", accuracy: 95 });
+    await agent
+      .post(`/api/releases/${releaseId}/production-signals`)
+      .send(await productionIngestBody(releaseId, { error_rate: 7.2 }, { idempotency_key: `runtime-${releaseId}` }))
+      .expect(200);
+    const rel = await queryOne("SELECT commit_sha FROM releases WHERE id = $1", [releaseId]);
+    await agent
+      .put(`/api/workspaces/${ws}/vcs-integration`)
+      .send({ provider: "github", owner: "useverdikt", repo: "Verdikt", access_token: "ghp_test_token_123456" })
+      .expect(200);
+    const start = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+    const end = new Date(Date.now() - 60 * 1000).toISOString();
+    await run(
+      `INSERT INTO vcs_monitoring_windows
+        (release_id, workspace_id, commit_sha, pr_number, monitoring_start, monitoring_end, window_minutes, status, created_at)
+       VALUES ($1, $2, $3, NULL, $4, $5, 120, 'pending', $6)
+       ON CONFLICT (release_id) DO UPDATE SET monitoring_start = excluded.monitoring_start, monitoring_end = excluded.monitoring_end, status = 'pending'`,
+      [releaseId, ws, rel.commit_sha, start, end, nowIso()]
+    );
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/repos/useverdikt/Verdikt")) {
+        return { ok: true, status: 200, json: async () => ({ default_branch: "main" }) };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+
+    const status = await scanWindow(await queryOne("SELECT * FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]));
+    assert.equal(status, "complete");
+    const win = await queryOne("SELECT inferred_outcome FROM vcs_monitoring_windows WHERE release_id = $1", [releaseId]);
+    assert.equal(win.inferred_outcome, "NO_INCIDENT_FOUND");
+    const alignment = await queryOne("SELECT actual_outcome, alignment FROM outcome_alignments WHERE release_id = $1", [
+      releaseId
+    ]);
+    assert.equal(alignment.actual_outcome, "INCIDENT");
+    assert.equal(alignment.alignment, "MISS");
   });
 });

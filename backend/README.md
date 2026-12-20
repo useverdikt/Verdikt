@@ -102,6 +102,7 @@ export ENABLE_ASSISTIVE_LLM=1
 Schema changes live in **`migrations/postgres/`** as ordered `NNN_*.sql` files. On startup the API or dedicated worker runs pending migrations and records them in **`schema_migrations`**. A shared PostgreSQL transaction-scoped advisory lock serializes concurrent API/worker startup, and all pending files run in that transaction so this remains safe behind transaction-pooling proxies such as Supavisor.
 
 - Add new changes as the next number (e.g. `002_add_feature.sql`) — do not rewrite already-applied files in production.
+- **V2 production evidence envelope (`054_production_evidence_envelope`):** apply this migration before starting application code that inserts `envelope_json` / `batch_id` or writes `observation_ids_json`. Startup runs pending migrations first, then checks that those columns exist. Rolling back application code is safe while the nullable columns remain. Do not drop the columns in production without an explicit rollback plan.
 
 ### Waitlist / request-access (`POST /api/waitlist-requests`)
 

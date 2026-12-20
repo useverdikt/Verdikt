@@ -428,6 +428,14 @@ Content-Type: application/json
                               ) : (
                                 <VcsObservationDetail signal_deltas={a.signal_deltas} />
                               )}
+                              {Array.isArray(a.observation_ids) && a.observation_ids.length > 0 ? (
+                                <div style={{ marginTop: 10, fontSize: 11, color: C.dim, fontFamily: C.mono, lineHeight: 1.5 }}>
+                                  Observations in this alignment: {a.observation_ids.join(", ")}
+                                  <div style={{ marginTop: 4 }}>
+                                    Origin is on each observation envelope: HTTP is self-reported; VCS rows record Verdikt monitor authorship, not GitHub/GitLab cryptographic attestation.
+                                  </div>
+                                </div>
+                              ) : null}
                             </td>
                           </tr>
                         )}
