@@ -14,6 +14,10 @@ const {
   scanWindow,
   getMonitoringWindow
 } = require("./_shared");
+const {
+  productionSourceFromAuth,
+  validateHttpProductionIngest
+} = require("../../lib/productionObservationContract");
 
 module.exports = function registerRoutes(app) {
   // ─── Recommendation Engine ────────────────────────────────────────────────────
@@ -22,20 +26,36 @@ module.exports = function registerRoutes(app) {
 
   app.post("/api/releases/:releaseId/production-signals", authMiddleware, requireReleaseAccess, requireNonViewer, async (req, res, next) => {
     try {
-    const { signals, source, idempotency_key: bodyKey, metadata } = req.body || {};
+    const { idempotency_key: bodyKey, metadata } = req.body || {};
     const releaseId = req.params.releaseId;
     const workspaceId = req.releaseRow.workspace_id;
+    const source = productionSourceFromAuth(req.auth);
+    if (!source) {
+      return sendError(res, req, 403, "untrusted_production_source", {
+        message: "Production observations require an authenticated session or API key."
+      });
+    }
 
-    if (!signals || typeof signals !== "object" || Array.isArray(signals)) {
-      return sendError(res, req, 400, "signals object is required");
+    const validated = validateHttpProductionIngest(req.releaseRow, req.body || {});
+    if (!validated.ok) {
+      return sendError(res, req, validated.status, validated.code, {
+        message: validated.message,
+        details: validated.details
+      });
     }
 
     const idempotencyKey = req.headers["x-idempotency-key"] || bodyKey || null;
 
-    const result = await ingestProductionSignals(releaseId, workspaceId, signals, {
-      source: source || "webhook",
+    const result = await ingestProductionSignals(releaseId, workspaceId, validated.signals, {
+      source,
+      allowVcsInference: false,
       idempotencyKey,
-      metadata: metadata || null
+      observedAt: validated.observed_at,
+      metadata: {
+        ...(metadata && typeof metadata === "object" && !Array.isArray(metadata) ? metadata : {}),
+        units: validated.units,
+        commit_sha: validated.commit_sha
+      }
     });
 
     if (result.inserted.length === 0 && result.duplicates.length > 0) {

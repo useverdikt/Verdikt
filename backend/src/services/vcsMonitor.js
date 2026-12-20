@@ -4,16 +4,20 @@
  * vcsMonitor.js — post-deploy Git incident-response monitoring from VCS activity.
  *
  * Integrity-first rules (see vcsFindings.js):
- *   CONFIRMED (INCIDENT / DEGRADED):
+ *   HEURISTIC (window-only, never scored):
+ *     - Regex/label matches without corroborating release identity
+ *   CONFIRMED (INCIDENT / DEGRADED) — SHA in the finding text, or a matching
+ *   release PR relationship (`Reverts #N` / the finding is the release PR):
  *     - Revert commit on main after deploy
  *     - Hotfix commit on main (2+ → INCIDENT, 1 → DEGRADED)
  *     - Incident-labelled PR merged within the monitor window
  *   INVESTIGATING (no MISS alone):
- *     - Open incident/hotfix-labelled PR during window — not merged
- *   NO_INCIDENT_FOUND (closed window, no Git findings):
+ *     - Confirmed open incident/hotfix-labelled PR during window — not merged
+ *   NO_INCIDENT_FOUND (closed window, no confirmed Git findings):
  *     - Recorded on the VCS window only; never ingested as production HEALTHY
  *   IGNORED:
  *     - Closed-unmerged labelled PRs
+ *   A bare #<pr_number> in text is not sufficient attribution.
  */
 
 const { queryOne, queryAll, run } = require("../database");
@@ -27,6 +31,8 @@ const {
   classifyCommitMessage,
   classifyPullRequest,
   findingsToSignals,
+  findingsToScoringSignals,
+  hasConfirmedFindings,
   deriveInferredOutcome,
   buildFindingsSummary,
   shouldIngestSignals
@@ -95,7 +101,7 @@ async function scanGitHub(cfg, commitSha, prNumber, since, until) {
   );
   for (const c of commits || []) {
     const msg = c.commit?.message || "";
-    const hit = classifyCommitMessage(msg, c.sha, commitSha);
+    const hit = classifyCommitMessage(msg, c.sha, commitSha, prNumber);
     if (!hit) continue;
     if (hit.kind === "revert") findings.revert_commits.push(hit);
     else findings.hotfix_commits.push(hit);
@@ -111,16 +117,21 @@ async function scanGitHub(cfg, commitSha, prNumber, since, until) {
         {
           number: pr.number,
           title: pr.title,
+          body: pr.body,
           labels: pr.labels,
           state: pr.state,
           created_at: pr.created_at,
           merged_at: pr.merged_at
         },
-        { sinceMs, untilMs }
+        { sinceMs, untilMs, commitSha, releasePrNumber: prNumber }
       );
       if (!classified) continue;
       if (classified.bucket === "hotfix_commits") {
-        findings.hotfix_commits.push({ sha: `PR#${pr.number}`, message: pr.title });
+        findings.hotfix_commits.push({
+          sha: `PR#${pr.number}`,
+          message: pr.title,
+          match_kind: classified.entry.match_kind
+        });
       } else {
         findings[classified.bucket].push(classified.entry);
       }
@@ -137,16 +148,20 @@ async function scanGitHub(cfg, commitSha, prNumber, since, until) {
 
 // ─── GitLab scan ──────────────────────────────────────────────────────────────
 
-async function scanGitLab(cfg, commitSha, _prNumber, since, until) {
+async function scanGitLab(cfg, commitSha, prNumber, since, until) {
   const findings = emptyFindings();
   const sinceMs = Date.parse(since);
   const untilMs = Date.parse(until);
 
   const sinceStr = new Date(since).toISOString();
-  const commits = await glFetch(cfg, `/repository/commits?since=${sinceStr}&per_page=100`);
+  const untilStr = new Date(until).toISOString();
+  const commits = await glFetch(
+    cfg,
+    `/repository/commits?since=${sinceStr}&until=${untilStr}&per_page=100`
+  );
   for (const c of commits || []) {
     const msg = c.title || c.message || "";
-    const hit = classifyCommitMessage(msg, c.id, commitSha);
+    const hit = classifyCommitMessage(msg, c.id, commitSha, prNumber);
     if (!hit) continue;
     if (hit.kind === "revert") findings.revert_commits.push(hit);
     else findings.hotfix_commits.push(hit);
@@ -158,22 +173,27 @@ async function scanGitLab(cfg, commitSha, _prNumber, since, until) {
   );
   for (const mr of mrs || []) {
     const classified = classifyPullRequest(
-      {
-        number: mr.iid,
-        title: mr.title,
-        labels: mr.labels,
-        state: mr.state,
-        created_at: mr.created_at,
-        merged_at: mr.merged_at
-      },
-      { sinceMs, untilMs }
-    );
-    if (!classified) continue;
-    if (classified.bucket === "hotfix_commits") {
-      findings.hotfix_commits.push({ sha: `MR!${mr.iid}`, message: mr.title });
-    } else {
-      findings[classified.bucket].push(classified.entry);
-    }
+        {
+          number: mr.iid,
+          title: mr.title,
+          body: mr.description,
+          labels: mr.labels,
+          state: mr.state,
+          created_at: mr.created_at,
+          merged_at: mr.merged_at
+        },
+        { sinceMs, untilMs, commitSha, releasePrNumber: prNumber }
+      );
+      if (!classified) continue;
+      if (classified.bucket === "hotfix_commits") {
+        findings.hotfix_commits.push({
+          sha: `MR!${mr.iid}`,
+          message: mr.title,
+          match_kind: classified.entry.match_kind
+        });
+      } else {
+        findings[classified.bucket].push(classified.entry);
+      }
   }
 
   return findings;
@@ -188,10 +208,26 @@ const MAX_CLOSED_WINDOW_SCANS = Number(process.env.VCS_MONITOR_MAX_SCANS || 48);
  * One key per window and scan: a refreshed window (new start) and each interim
  * scan record their own observations instead of being dropped as duplicates.
  */
+function monitoringStartEpochMs(monitoringStart) {
+  if (monitoringStart instanceof Date) {
+    const ms = monitoringStart.getTime();
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+  if (typeof monitoringStart === "string" && monitoringStart.trim()) {
+    const ms = Date.parse(monitoringStart);
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+  return NaN;
+}
+
+function vcsWindowKeyPrefix(window) {
+  const startMs = monitoringStartEpochMs(window?.monitoring_start);
+  return `vcs_${window.release_id}_${Number.isFinite(startMs) ? startMs : "nostart"}_`;
+}
+
 function vcsIngestKey(window, windowClosed) {
-  const startMs = Date.parse(window.monitoring_start);
   const phase = windowClosed ? "final" : `interim_${Number(window.scan_count || 0)}`;
-  return `vcs_${window.release_id}_${Number.isFinite(startMs) ? startMs : "nostart"}_${phase}`;
+  return `${vcsWindowKeyPrefix(window)}${phase}`;
 }
 
 async function windowStillCurrent(releaseId, monitoringStart) {
@@ -249,23 +285,50 @@ async function scanWindow(window) {
     return Number(updated?.changes || 0) === 1 ? failureStatus : "superseded";
   }
 
-  const signals = findingsToSignals(findings);
-  const inferredOutcome = deriveInferredOutcome(signals, windowClosed);
+  const recordedSignals = findingsToSignals(findings);
+  const scoringSignals = findingsToScoringSignals(findings);
+  const inferredOutcome = deriveInferredOutcome(scoringSignals, windowClosed);
 
   if (!(await windowStillCurrent(release_id, monitoring_start))) return "superseded";
 
-  if (shouldIngestSignals(signals, windowClosed)) {
+  // Exact prefix match on vcsIngestKey identity. Do not use unescaped LIKE:
+  // `_` is a wildcard and would leak investigating state across windows.
+  const windowKeyPrefix = vcsWindowKeyPrefix(window);
+  const previousInvestigatingRow = await queryOne(
+    `SELECT value FROM production_observations
+      WHERE release_id = $1
+        AND signal_name = 'vcs_investigating_prs'
+        AND source = 'vcs_inference'
+        AND idempotency_key IS NOT NULL
+        AND LEFT(idempotency_key, LENGTH($2)) = $2
+      ORDER BY id DESC LIMIT 1`,
+    [release_id, windowKeyPrefix]
+  );
+  const previousInvestigating = Number(previousInvestigatingRow?.value || 0);
+
+  if (shouldIngestSignals(scoringSignals, windowClosed, { previousInvestigating })) {
     const summary = buildFindingsSummary(findings, inferredOutcome);
-    await ingestProductionSignals(release_id, workspace_id, signals, {
+    await ingestProductionSignals(release_id, workspace_id, scoringSignals, {
       source: "vcs_inference",
+      allowVcsInference: true,
       idempotencyKey: vcsIngestKey(window, windowClosed),
-      metadata: { provider: cfg.provider, findings_summary: summary, integrity_model: "v3" }
+      metadata: {
+        provider: cfg.provider,
+        findings_summary: summary,
+        integrity_model: "v4",
+        recorded_signals: recordedSignals,
+        scoring_signals: scoringSignals,
+        monitoring_start: Number.isFinite(Date.parse(monitoring_start))
+          ? new Date(monitoring_start).toISOString()
+          : monitoring_start,
+        attribution: hasConfirmedFindings(scoringSignals) ? "confirmed" : null
+      }
     });
-    console.log(`[vcs_monitor] ${release_id} → ${inferredOutcome} (${JSON.stringify(signals)})`);
+    console.log(`[vcs_monitor] ${release_id} → ${inferredOutcome} (${JSON.stringify(scoringSignals)})`);
   }
 
   const newStatus = windowClosed ? "complete" : "scanning";
-  const marked = await markWindow(release_id, monitoring_start, newStatus, findings, signals, inferredOutcome);
+  const marked = await markWindow(release_id, monitoring_start, newStatus, findings, scoringSignals, inferredOutcome);
   return marked ? newStatus : "superseded";
 }
 
@@ -418,6 +481,7 @@ module.exports = {
   refreshMonitoringWindowForProd,
   scanWindow,
   vcsIngestKey,
+  vcsWindowKeyPrefix,
   getMonitoringWindow,
   getWorkspaceMonitoringSummary
 };

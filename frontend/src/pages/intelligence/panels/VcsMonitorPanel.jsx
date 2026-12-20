@@ -78,8 +78,9 @@ export function VcsMonitorPanel({ wsId }) {
       </div>
       <div style={{ marginBottom: 16, padding: "10px 14px", borderRadius: 8, background: C.raise, border: `1px solid ${C.border}`, fontSize: 12, color: C.muted, lineHeight: 1.6 }}>
         <strong style={{ color: C.text }}>How this works:</strong> After each prod merge, Verdikt opens a 2-hour window on your connected repo.
-        <strong style={{ color: C.text }}> Confirmed</strong> Git signals require impact on <code>main</code> (merged incident PR, revert, or hotfix commit).
-        Open labelled PRs are <strong style={{ color: C.text }}>investigating</strong> only — they do not trigger MISS on their own.
+        <strong style={{ color: C.text }}> Confirmed</strong> Git signals require the release commit SHA in the finding text, or a matching release PR relationship (the finding is the release PR, or the text <code>Reverts #N</code> for that PR).
+        Heuristic regex or label matches stay on the window and are not scored.
+        Open confirmed labelled PRs are <strong style={{ color: C.text }}>investigating</strong> only — they do not trigger MISS on their own.
         A window with <strong style={{ color: C.text }}>no Git incident found</strong> does not classify production as <code>HEALTHY</code> without runtime telemetry.
       </div>
 

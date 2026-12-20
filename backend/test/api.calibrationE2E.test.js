@@ -32,6 +32,24 @@ async function registerAgent(app, label) {
   return { agent, ws };
 }
 
+async function productionIngestBody(releaseId, signals, extra = {}) {
+  const rel = await queryOne("SELECT commit_sha, verdict_issued_at FROM releases WHERE id = $1", [releaseId]);
+  const units = {};
+  for (const name of Object.keys(signals)) {
+    if (name === "error_rate" || name === "errorRate") units[name] = "percent";
+    else if (name === "p95latency" || name === "p95") units[name] = "ms";
+    else units[name] = "score_0_100";
+  }
+  const verdictMs = Date.parse(rel.verdict_issued_at || "") || Date.now();
+  return {
+    commit_sha: rel.commit_sha,
+    observed_at: new Date(Math.max(Date.now(), verdictMs)).toISOString(),
+    signals,
+    units,
+    ...extra
+  };
+}
+
 async function passingSignals(ws, overrides = {}) {
   const { getThresholdMap } = require("../src/services/domain");
   const thresholdMap = await getThresholdMap(ws);
@@ -55,7 +73,7 @@ describe("calibration e2e: prod signals → alignment → suggestions", () => {
 
     const created = await agent
       .post(`/api/workspaces/${ws}/releases`)
-      .send({ version: "cal-e2e-cautious-v1", release_type: "model_update" })
+      .send({ version: "cal-e2e-cautious-v1", release_type: "model_update", commit_sha: crypto.randomBytes(20).toString("hex") })
       .expect(201);
     const releaseId = created.body.id;
 
@@ -68,11 +86,13 @@ describe("calibration e2e: prod signals → alignment → suggestions", () => {
 
     const prod = await agent
       .post(`/api/releases/${releaseId}/production-signals`)
-      .send({
-        source: "datadog",
-        idempotency_key: `cal-e2e-cautious-${releaseId}`,
-        signals: { accuracy: 94, error_rate: 0.2 }
-      })
+      .send(
+        await productionIngestBody(
+          releaseId,
+          { accuracy: 94, error_rate: 0.2 },
+          { source: "datadog", idempotency_key: `cal-e2e-cautious-${releaseId}` }
+        )
+      )
       .expect(200);
     assert.ok(prod.body.inserted.includes("accuracy"));
 
@@ -102,7 +122,7 @@ describe("calibration e2e: prod signals → alignment → suggestions", () => {
 
     const created = await agent
       .post(`/api/workspaces/${ws}/releases`)
-      .send({ version: "cal-e2e-miss-v1", release_type: "model_update" })
+      .send({ version: "cal-e2e-miss-v1", release_type: "model_update", commit_sha: crypto.randomBytes(20).toString("hex") })
       .expect(201);
     const releaseId = created.body.id;
 
@@ -116,11 +136,13 @@ describe("calibration e2e: prod signals → alignment → suggestions", () => {
     // accuracy < 70 → INCIDENT; also include a large drop vs pre so missSuggestions has a delta fallback
     await agent
       .post(`/api/releases/${releaseId}/production-signals`)
-      .send({
-        source: "datadog",
-        idempotency_key: `cal-e2e-miss-${releaseId}`,
-        signals: { accuracy: 60, error_rate: 0.1 }
-      })
+      .send(
+        await productionIngestBody(
+          releaseId,
+          { accuracy: 60, error_rate: 0.1 },
+          { source: "datadog", idempotency_key: `cal-e2e-miss-${releaseId}` }
+        )
+      )
       .expect(200);
 
     const align = await agent.post(`/api/releases/${releaseId}/production-signals/align`).expect(200);
@@ -156,7 +178,7 @@ describe("calibration e2e: prod signals → alignment → suggestions", () => {
 
     const created = await agent
       .post(`/api/workspaces/${ws}/releases`)
-      .send({ version: "cal-e2e-suggest-v1", release_type: "model_update" })
+      .send({ version: "cal-e2e-suggest-v1", release_type: "model_update", commit_sha: crypto.randomBytes(20).toString("hex") })
       .expect(201);
     const releaseId = created.body.id;
 
@@ -167,7 +189,13 @@ describe("calibration e2e: prod signals → alignment → suggestions", () => {
 
     await agent
       .post(`/api/releases/${releaseId}/production-signals`)
-      .send({ signals: { accuracy: 93, error_rate: 0.1 }, idempotency_key: `cal-e2e-suggest-${releaseId}` })
+      .send(
+        await productionIngestBody(
+          releaseId,
+          { accuracy: 93, error_rate: 0.1 },
+          { idempotency_key: `cal-e2e-suggest-${releaseId}` }
+        )
+      )
       .expect(200);
 
     const align = await agent.post(`/api/releases/${releaseId}/production-signals/align`).expect(200);
@@ -188,7 +216,7 @@ describe("calibration e2e: prod signals → alignment → suggestions", () => {
 
     const created = await agent
       .post(`/api/workspaces/${ws}/releases`)
-      .send({ version: "cal-e2e-auto-v1", release_type: "model_update" })
+      .send({ version: "cal-e2e-auto-v1", release_type: "model_update", commit_sha: crypto.randomBytes(20).toString("hex") })
       .expect(201);
     const releaseId = created.body.id;
 
@@ -199,7 +227,13 @@ describe("calibration e2e: prod signals → alignment → suggestions", () => {
 
     await agent
       .post(`/api/releases/${releaseId}/production-signals`)
-      .send({ signals: { accuracy: 93, error_rate: 0.1 }, idempotency_key: `cal-e2e-auto-${releaseId}` })
+      .send(
+        await productionIngestBody(
+          releaseId,
+          { accuracy: 93, error_rate: 0.1 },
+          { idempotency_key: `cal-e2e-auto-${releaseId}` }
+        )
+      )
       .expect(200);
 
     const align = await agent.post(`/api/releases/${releaseId}/production-signals/align`).expect(200);
@@ -221,7 +255,7 @@ describe("calibration e2e: prod signals → alignment → suggestions", () => {
 
     const created = await agent
       .post(`/api/workspaces/${ws}/releases`)
-      .send({ version: "cal-e2e-floor-v1", release_type: "model_update" })
+      .send({ version: "cal-e2e-floor-v1", release_type: "model_update", commit_sha: crypto.randomBytes(20).toString("hex") })
       .expect(201);
     const releaseId = created.body.id;
     const ts = new Date().toISOString();

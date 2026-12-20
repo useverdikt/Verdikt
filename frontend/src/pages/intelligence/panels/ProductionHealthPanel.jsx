@@ -167,7 +167,7 @@ export function ProductionHealthPanel({ wsId, prodObservationEnabled, suppressPr
           <div style={{ padding: "14px 16px", borderRadius: 10, background: C.raise, border: `1px solid ${C.border}`, marginBottom: 14 }}>
             <div style={{ fontSize: 13, fontWeight: 700, color: C.text, marginBottom: 6 }}>Waiting for first alignment</div>
             <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.7 }}>
-              VCS monitoring automatically detects Git incident-response signals (reverts, hotfixes, merged incident PRs) after each certified release.
+              VCS monitoring records Git incident-response findings after each certified release. Confirmed findings require the release SHA or a matching PR relationship; heuristic matches stay on the window and are not scored.
               To classify releases as <strong style={{ color: C.text }}>HEALTHY</strong> and score prediction accuracy, post runtime telemetry (error rate, latency, or eval scores) to{" "}
               <code>POST /api/releases/:releaseId/production-signals</code>.
             </div>
@@ -209,12 +209,18 @@ X-Idempotency-Key: deploy-<build-id>
 Content-Type: application/json
 
 {
+  "commit_sha": "<release commit sha>",
+  "observed_at": "2026-12-20T15:00:00.000Z",
   "signals": {
     "accuracy": 91.2,
     "hallucination": 93.0,
     "p95latency": 310
   },
-  "source": "datadog"
+  "units": {
+    "accuracy": "score_0_100",
+    "hallucination": "score_0_100",
+    "p95latency": "ms"
+  }
 }`}
                 </pre>
               </div>
@@ -323,7 +329,12 @@ Content-Type: application/json
 X-Idempotency-Key: deploy-<build-id>
 Content-Type: application/json
 
-{ "signals": { "accuracy": 91.2, "p95latency": 310 }, "source": "datadog" }`}
+{
+  "commit_sha": "<release commit sha>",
+  "observed_at": "2026-12-20T15:00:00.000Z",
+  "signals": { "accuracy": 91.2, "p95latency": 310 },
+  "units": { "accuracy": "score_0_100", "p95latency": "ms" }
+}`}
               </pre>
             </div>
           )}
