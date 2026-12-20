@@ -30,6 +30,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       artifact_url: ${{ steps.upload.outputs.artifact-url }}
+      base_sha: ${{ steps.shas.outputs.base_sha }}
+      head_sha: ${{ steps.shas.outputs.head_sha }}
+      head_tree: ${{ steps.shas.outputs.head_tree }}
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16
@@ -56,6 +59,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - id: shas
+        name: Record exact verify base and head SHAs
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          echo "base_sha=$(git rev-parse "origin/$BASE_REF")" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "head_tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          echo "Verify SHAs: base=$(git rev-parse "origin/$BASE_REF") head=$(git rev-parse HEAD) tree=$(git rev-parse 'HEAD^{tree}')"
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -74,11 +86,15 @@ jobs:
 
       - name: Run Proofline full verification (advisory)
         continue-on-error: true
-        run: proofline verify --full --keep-going --base "origin/$BASE_REF"
+        env:
+          VERIFY_BASE_SHA: ${{ steps.shas.outputs.base_sha }}
+        run: proofline verify --full --keep-going --base "$VERIFY_BASE_SHA"
 
       - name: Run Proofline merged-tree verification (advisory)
         continue-on-error: true
-        run: proofline verify --merged --keep-going --base "origin/$BASE_REF"
+        env:
+          VERIFY_BASE_SHA: ${{ steps.shas.outputs.base_sha }}
+        run: proofline verify --merged --keep-going --base "$VERIFY_BASE_SHA"
 
       - id: upload
         uses: actions/upload-artifact@v4
@@ -137,6 +153,44 @@ jobs:
           name: proofline-evidence
           path: pr/.proofline
 
+      - name: Reconstruct merged tree from verify SHAs
+        id: reconstruct
+        working-directory: pr
+        env:
+          VERIFY_BASE_SHA: ${{ needs.verify.outputs.base_sha }}
+          VERIFY_HEAD_SHA: ${{ needs.verify.outputs.head_sha }}
+          PROOFLINE_MERGED_JSON: ${{ github.workspace }}/pr/.proofline/merged.json
+          PROOFLINE_REPO_ROOT: ${{ github.workspace }}/pr
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set +e
+          echo "RECONSTRUCT_OK=0" >> "$GITHUB_ENV"
+          if [ ! -f .proofline/merged.json ]; then
+            echo "No merged.json from verify; skipping reconstruction. Gate will report merged-tree status."
+            echo "RECONSTRUCT_OK=skip" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          if [ -z "${VERIFY_BASE_SHA:-}" ] || [ -z "${VERIFY_HEAD_SHA:-}" ]; then
+            echo "Merged-tree reconstruction failed closed: verify job did not export exact base and head SHAs."
+            exit 0
+          fi
+          git fetch --no-tags origin "$VERIFY_BASE_SHA" "$VERIFY_HEAD_SHA"
+          SCRIPT=""
+          if [ -f ../trusted/scripts/proofline-reconstruct-merged.mjs ]; then
+            SCRIPT="../trusted/scripts/proofline-reconstruct-merged.mjs"
+          elif [ "$PR_HEAD_REPO" = "$GITHUB_REPOSITORY" ] && [ -f scripts/proofline-reconstruct-merged.mjs ]; then
+            SCRIPT="scripts/proofline-reconstruct-merged.mjs"
+          else
+            echo "Merged-tree reconstruction failed closed: reconstruction script not available from a trusted checkout."
+            exit 0
+          fi
+          if node "$SCRIPT"; then
+            echo "RECONSTRUCT_OK=1" >> "$GITHUB_ENV"
+          else
+            echo "Merged-tree reconstruction failed closed; gate verdict will not be published."
+          fi
+          exit 0
+
       - name: Copy PR title & description as product intent
         working-directory: pr
         env:
@@ -150,15 +204,31 @@ jobs:
         working-directory: pr
         env:
           GH_TOKEN: ${{ github.token }}
+          VERIFY_BASE_SHA: ${{ needs.verify.outputs.base_sha }}
         run: |
           set +e
-          proofline status --base "origin/$BASE_REF"
+          if [ "${RECONSTRUCT_OK:-0}" = "0" ]; then
+            echo "Skipping gate evaluation: merged-tree reconstruction failed closed."
+            echo "PROOFLINE_GATE_EXIT=reconstruct-failed" >> "$GITHUB_ENV"
+            {
+              echo "# Proofline Verification Evidence (Advisory)"
+              echo ""
+              echo "Merged-tree reconstruction failed closed. No verdict was published."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -z "${VERIFY_BASE_SHA:-}" ]; then
+            echo "Skipping gate evaluation: verify base SHA is missing."
+            echo "PROOFLINE_GATE_EXIT=reconstruct-failed" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          proofline status --base "$VERIFY_BASE_SHA"
           echo "---"
-          proofline plan --base "origin/$BASE_REF"
+          proofline plan --base "$VERIFY_BASE_SHA"
           echo "---"
-          proofline gate --github --json --base "origin/$BASE_REF" > "$RUNNER_TEMP/proofline-gate.json"
+          proofline gate --github --json --base "$VERIFY_BASE_SHA" > "$RUNNER_TEMP/proofline-gate.json"
           GATE_EXIT=$?
-          proofline gate --github --base "origin/$BASE_REF" || true
+          proofline gate --github --base "$VERIFY_BASE_SHA" || true
           echo "Proofline advisory gate exit code: $GATE_EXIT (0=merge, 1=blocked, 3=needs-agent-review, 4=needs-human)"
           echo "PROOFLINE_GATE_EXIT=$GATE_EXIT" >> "$GITHUB_ENV"
           echo "PROOFLINE_EXPECTED_TREE=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_ENV"
@@ -167,7 +237,7 @@ jobs:
             echo ""
             echo "_Advisory mode: this workflow reports Proofline's verdict without blocking merges while calibrating._"
             echo ""
-            proofline evidence --github --base "origin/$BASE_REF"
+            proofline evidence --github --base "$VERIFY_BASE_SHA"
           } >> "$GITHUB_STEP_SUMMARY"
           exit 0
 
@@ -183,6 +253,10 @@ jobs:
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set +e
+          if [ "${RECONSTRUCT_OK:-0}" = "0" ]; then
+            echo "Skipping Proofline PR comment: merged-tree reconstruction failed closed."
+            exit 0
+          fi
           # Only comment on recognized gate exit codes (0=merge, 1=blocked, 3=needs-agent-review, 4=needs-human).
           case "${PROOFLINE_GATE_EXIT:-}" in
             0|1|3|4) ;;
