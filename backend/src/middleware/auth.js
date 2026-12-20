@@ -196,6 +196,7 @@ async function requireReleaseAccess(req, res, next) {
     }
     const allowed = await userHasWorkspaceAccess(req.auth.sub, release.workspace_id);
     if (!allowed && isInternalWorkspaceViewerEmail(req.auth.email)) {
+      req.auth.crossWorkspaceViewer = true;
       req.releaseRow = release;
       return next();
     }

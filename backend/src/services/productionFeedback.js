@@ -5,6 +5,7 @@
  */
 
 const { queryOne, queryAll, run, transaction } = require("../database");
+const { assertProductionEnvelopeSchema } = require("../database/productionEnvelopeSchema");
 const { nowIso } = require("../lib/time");
 const { safeJsonParse } = require("../lib/safeJson");
 const { parseRecommendationBlob } = require("./intelligenceBuilder");
@@ -12,8 +13,19 @@ const {
   HTTP_SOURCES,
   VCS_SOURCE,
   canonicalizeProductionSignalName,
-  isVcsSignalName
+  isVcsSignalName,
+  expectedUnitForSignal
 } = require("../lib/productionObservationContract");
+const {
+  newObservationBatchId,
+  provenanceFromHttpAuth,
+  provenanceFromVcsMonitor,
+  identityFromRelease,
+  buildStoredEnvelope,
+  presentEnvelope,
+  observationResponseLinks,
+  observationIdString
+} = require("../lib/productionEvidenceEnvelope");
 
 const RUNTIME_OUTCOME_CRITERIA = {
   error_rate: [
@@ -137,9 +149,21 @@ function scoringSignalName(row, monitoringStart = null) {
   return canonicalizeProductionSignalName(raw) || raw;
 }
 
+function toObservationId(id) {
+  return observationIdString(id);
+}
+
+function recordIncludedId(includedIds, row) {
+  const id = toObservationId(row?.id);
+  if (id == null) return;
+  includedIds.push(id);
+}
+
 function aggregateProductionObservations(postRows, opts = {}) {
   const monitoringStart = opts.monitoringStart || null;
+  const collectIncludedIds = opts.collectIncludedIds === true;
   const aggregated = {};
+  const includedIds = [];
   for (const row of postRows || []) {
     const name = scoringSignalName(row, monitoringStart);
     const value = row?.value;
@@ -154,25 +178,185 @@ function aggregateProductionObservations(postRows, opts = {}) {
       } else {
         aggregated[name] = isBelow ? Math.min(aggregated[name], value) : Math.max(aggregated[name], value);
       }
+      if (collectIncludedIds) recordIncludedId(includedIds, row);
       continue;
     }
 
     if (name === "vcs_investigating_prs") {
       if (!isValidObservationValue(name, value)) continue;
       aggregated[name] = value;
+      if (collectIncludedIds) recordIncludedId(includedIds, row);
       continue;
     }
 
     aggregated[name] = value;
+    if (collectIncludedIds) recordIncludedId(includedIds, row);
   }
+  if (collectIncludedIds) return { aggregated, includedIds };
   return aggregated;
 }
 
 const INSERT_OBS_SQL = `
   INSERT INTO production_observations
-    (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, metadata_json, created_at)
-  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, metadata_json, created_at, envelope_json, batch_id)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+  RETURNING id
 `;
+
+const INSERT_OBS_IDEMPOTENT_SQL = `
+  INSERT INTO production_observations
+    (release_id, workspace_id, signal_name, value, observed_at, source, idempotency_key, metadata_json, created_at, envelope_json, batch_id)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+  ON CONFLICT (release_id, signal_name, idempotency_key) WHERE idempotency_key IS NOT NULL
+  DO NOTHING
+  RETURNING id
+`;
+
+async function lockWorkspaceAlignment(tx, workspaceId) {
+  await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [workspaceId]);
+}
+
+async function lockReleaseAlignment(tx, releaseId) {
+  await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`prod_align:${releaseId}`]);
+}
+
+async function loadObservationByIdempotency(tx, releaseId, signalName, idempotencyKey) {
+  return tx.queryOne(
+    "SELECT id, envelope_json, batch_id FROM production_observations WHERE release_id = $1 AND signal_name = $2 AND idempotency_key = $3 LIMIT 1",
+    [releaseId, signalName, idempotencyKey]
+  );
+}
+
+function alignmentComputeFailedError(cause, details) {
+  const err = new Error(`alignment_compute_failed: ${cause?.message || "unknown error"}`);
+  err.code = "alignment_compute_failed";
+  err.status = 500;
+  err.statusCode = 500;
+  err.details = details;
+  err.cause = cause;
+  return err;
+}
+
+function normalizeObservationIds(ids) {
+  if (!Array.isArray(ids)) return null;
+  return ids.map((id) => observationIdString(id)).filter((id) => id != null);
+}
+
+function sameObservationIds(left, right) {
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  return left.every((id, index) => String(id) === String(right[index]));
+}
+
+async function eligibleObservationIdsForRelease(releaseId) {
+  const postRows = await queryAll(
+    "SELECT id, signal_name, value, source, metadata_json FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
+    [releaseId]
+  );
+  if (postRows.length === 0) return { observationCount: 0, eligibleIds: [] };
+  const window = await queryOne(
+    "SELECT monitoring_start FROM vcs_monitoring_windows WHERE release_id = $1",
+    [releaseId]
+  );
+  const { includedIds } = aggregateProductionObservations(postRows, {
+    monitoringStart: window?.monitoring_start || null,
+    collectIncludedIds: true
+  });
+  return { observationCount: postRows.length, eligibleIds: includedIds.map(String) };
+}
+
+async function alignmentNeedsObservationRecompute(releaseId) {
+  const { observationCount, eligibleIds } = await eligibleObservationIdsForRelease(releaseId);
+  // Silent VCS close and ineligible-only historical rows must not create or
+  // rewrite an alignment. Alignment stays evidence-backed by eligible observations.
+  if (observationCount === 0 || eligibleIds.length === 0) return false;
+  const align = await queryOne(
+    "SELECT observation_ids_json FROM outcome_alignments WHERE release_id = $1",
+    [releaseId]
+  );
+  if (!align) return true;
+  const alignedIds = normalizeObservationIds(safeJsonParse(align.observation_ids_json, null));
+  if (!alignedIds) return true;
+  return !sameObservationIds(eligibleIds, alignedIds);
+}
+
+async function recomputeAlignmentAfterIngest(releaseId, workspaceId, details) {
+  try {
+    await computeOutcomeAlignment(releaseId, workspaceId);
+  } catch (err) {
+    console.error("[production_feedback] alignment compute failed:", releaseId, err?.message);
+    throw alignmentComputeFailedError(err, details);
+  }
+  try {
+    await computeProductionAdjustment(workspaceId);
+  } catch (err) {
+    console.error("[production_feedback] adjustment compute failed:", workspaceId, err?.message);
+  }
+}
+
+async function ensureReleaseAlignmentCurrent(releaseId, workspaceId) {
+  if (!(await alignmentNeedsObservationRecompute(releaseId))) return null;
+  await recomputeAlignmentAfterIngest(releaseId, workspaceId, {
+    release_id: releaseId,
+    links: observationResponseLinks(releaseId)
+  });
+  // A concurrent insert can land after the first recompute read. Re-check the
+  // eligible observation IDs and fail closed rather than treating stale as current.
+  if (await alignmentNeedsObservationRecompute(releaseId)) {
+    await recomputeAlignmentAfterIngest(releaseId, workspaceId, {
+      release_id: releaseId,
+      links: observationResponseLinks(releaseId)
+    });
+  }
+  if (await alignmentNeedsObservationRecompute(releaseId)) {
+    throw alignmentComputeFailedError(new Error("alignment remained stale after recompute"), {
+      release_id: releaseId,
+      links: observationResponseLinks(releaseId)
+    });
+  }
+  return true;
+}
+
+function envelopeForObservation({
+  release,
+  signalName,
+  value,
+  source,
+  vcsPath,
+  auth,
+  observedAt,
+  ingestedAt,
+  batchId,
+  units,
+  commitSha
+}) {
+  if (!release) return null;
+  const provenance = vcsPath ? provenanceFromVcsMonitor() : provenanceFromHttpAuth(auth);
+  const identity = identityFromRelease(release, {
+    signalName,
+    unit: vcsPath ? "count" : expectedUnitForSignal(signalName) || (units && units[signalName]) || null,
+    commitSha
+  });
+  const vcsMeta =
+    vcsPath && source === VCS_SOURCE
+      ? {
+          provider: release._vcsProvider || null,
+          monitoring_start: release._vcsMonitoringStart || null,
+          attribution: release._vcsAttribution ?? null,
+          integrity_model: release._vcsIntegrityModel || null
+        }
+      : null;
+  return buildStoredEnvelope({
+    batchId,
+    identity,
+    value,
+    provenance,
+    observedAt,
+    ingestedAt,
+    verdictIssuedAt: release.verdict_issued_at,
+    timingValid: true,
+    vcs: vcsMeta
+  });
+}
 
 async function ingestProductionSignals(releaseId, workspaceId, signals, opts = {}) {
   const {
@@ -180,7 +364,9 @@ async function ingestProductionSignals(releaseId, workspaceId, signals, opts = {
     allowVcsInference = false,
     idempotencyKey = null,
     metadata = null,
-    observedAt = null
+    observedAt = null,
+    auth = null,
+    release: releaseHint = null
   } = opts;
   const now = nowIso();
   const observed_at = observedAt || now;
@@ -188,12 +374,32 @@ async function ingestProductionSignals(releaseId, workspaceId, signals, opts = {
   const vcsPath = allowVcsInference === true && source === VCS_SOURCE;
   const httpPath = HTTP_SOURCES.has(source);
 
+  await assertProductionEnvelopeSchema();
+
   const inserted = [];
   const duplicates = [];
   const errors = [];
+  const envelopes = [];
+  const batchId = newObservationBatchId();
 
   if (!vcsPath && !httpPath) {
-    return { inserted, duplicates, errors: ["untrusted_production_source"] };
+    return { inserted, duplicates, errors: ["untrusted_production_source"], batch_id: null, envelopes: [] };
+  }
+
+  const releaseRow =
+    releaseHint ||
+    (await queryOne(
+      `SELECT id, workspace_id, commit_sha, environment, github_owner, github_repo, github_branch, pr_number, verdict_issued_at
+         FROM releases WHERE id = $1`,
+      [releaseId]
+    ));
+  if (releaseRow && metadata && typeof metadata === "object") {
+    releaseRow._vcsProvider = metadata.provider || null;
+    releaseRow._vcsMonitoringStart = metadata.monitoring_start || null;
+    releaseRow._vcsAttribution = Object.prototype.hasOwnProperty.call(metadata, "attribution")
+      ? metadata.attribution
+      : null;
+    releaseRow._vcsIntegrityModel = metadata.integrity_model || null;
   }
 
   await transaction(async (tx) => {
@@ -224,17 +430,33 @@ async function ingestProductionSignals(releaseId, workspaceId, signals, opts = {
         continue;
       }
       if (idempotencyKey) {
-        const existing = await tx.queryOne(
-          "SELECT id FROM production_observations WHERE release_id = $1 AND signal_name = $2 AND idempotency_key = $3 LIMIT 1",
-          [releaseId, signalName, idempotencyKey]
-        );
+        const existing = await loadObservationByIdempotency(tx, releaseId, signalName, idempotencyKey);
         if (existing) {
           duplicates.push(signalName);
+          const stored = presentEnvelope(
+            { ...existing, release_id: releaseId, workspace_id: workspaceId, signal_name: signalName },
+            { auth }
+          );
+          envelopes.push({ signal_name: signalName, envelope: stored, duplicate: true });
           continue;
         }
       }
       try {
-        await tx.run(INSERT_OBS_SQL, [
+        const envelope = envelopeForObservation({
+          release: releaseRow,
+          signalName,
+          value,
+          source,
+          vcsPath,
+          auth,
+          observedAt: observed_at,
+          ingestedAt: now,
+          batchId,
+          units: metadata?.units,
+          commitSha: metadata?.commit_sha || releaseRow?.commit_sha
+        });
+        const insertSql = idempotencyKey ? INSERT_OBS_IDEMPOTENT_SQL : INSERT_OBS_SQL;
+        const insertedRow = await tx.run(insertSql, [
           releaseId,
           workspaceId,
           signalName,
@@ -243,30 +465,83 @@ async function ingestProductionSignals(releaseId, workspaceId, signals, opts = {
           source,
           idempotencyKey,
           metaJson,
-          now
+          now,
+          envelope ? JSON.stringify(envelope) : null,
+          envelope ? batchId : null
         ]);
+        if (idempotencyKey && insertedRow.lastInsertRowid == null) {
+          duplicates.push(signalName);
+          const existing = await loadObservationByIdempotency(tx, releaseId, signalName, idempotencyKey);
+          if (existing) {
+            envelopes.push({
+              signal_name: signalName,
+              envelope: presentEnvelope(
+                { ...existing, release_id: releaseId, workspace_id: workspaceId, signal_name: signalName },
+                { auth }
+              ),
+              duplicate: true
+            });
+          }
+          continue;
+        }
         inserted.push(signalName);
+        if (envelope) {
+          envelopes.push({
+            signal_name: signalName,
+            envelope: presentEnvelope(
+              {
+                id: insertedRow.lastInsertRowid,
+                envelope_json: JSON.stringify(envelope),
+                batch_id: batchId,
+                release_id: releaseId,
+                workspace_id: workspaceId,
+                signal_name: signalName,
+                value
+              },
+              { auth }
+            )
+          });
+        }
       } catch (err) {
-        if (err.message?.includes("UNIQUE") || err.message?.includes("duplicate")) duplicates.push(signalName);
-        else errors.push(`${signalName}: ${err.message}`);
+        errors.push(`${signalName}: ${err.message}`);
       }
     }
   });
 
-  if (inserted.length > 0) {
-    try {
-      await computeOutcomeAlignment(releaseId, workspaceId);
-    } catch (err) {
-      console.error("[production_feedback] alignment compute failed:", releaseId, err?.message);
+  const ingestDetails = {
+    release_id: releaseId,
+    inserted,
+    duplicates,
+    batch_id: inserted.length > 0 ? batchId : envelopes.find((item) => item.envelope?.batch_id)?.envelope.batch_id || null,
+    links: observationResponseLinks(releaseId)
+  };
+  const shouldRecompute =
+    inserted.length > 0 ||
+    (duplicates.length > 0 && (await alignmentNeedsObservationRecompute(releaseId)));
+  if (shouldRecompute) {
+    await recomputeAlignmentAfterIngest(releaseId, workspaceId, ingestDetails);
+    // Concurrent inserts can land after the recompute read. Re-check eligible
+    // observation IDs and fail closed rather than treating stale as current.
+    if (await alignmentNeedsObservationRecompute(releaseId)) {
+      await recomputeAlignmentAfterIngest(releaseId, workspaceId, ingestDetails);
     }
-    try {
-      await computeProductionAdjustment(workspaceId);
-    } catch (err) {
-      console.error("[production_feedback] adjustment compute failed:", workspaceId, err?.message);
+    if (await alignmentNeedsObservationRecompute(releaseId)) {
+      throw alignmentComputeFailedError(new Error("alignment remained stale after recompute"), ingestDetails);
     }
   }
 
-  return { inserted, duplicates, errors };
+  const duplicateBatchId =
+    inserted.length === 0 && duplicates.length > 0
+      ? envelopes.find((item) => item.envelope?.batch_id)?.envelope.batch_id || null
+      : null;
+
+  return {
+    inserted,
+    duplicates,
+    errors,
+    batch_id: inserted.length > 0 ? batchId : duplicateBatchId,
+    envelopes
+  };
 }
 
 function deriveActualOutcome(postMap) {
@@ -322,11 +597,17 @@ function deriveActualOutcome(postMap) {
   return { outcome, criteria_triggers: triggered, runtime_signals: validRuntimeSignals };
 }
 
-async function computeOutcomeAlignment(releaseId, workspaceId, opts = {}) {
-  const { suppressEffects = false, tx = null } = opts;
-  const dbQueryOne = tx ? tx.queryOne.bind(tx) : queryOne;
-  const dbQueryAll = tx ? tx.queryAll.bind(tx) : queryAll;
-  const dbRun = tx ? tx.run.bind(tx) : run;
+async function computeOutcomeAlignmentLocked(releaseId, workspaceId, opts = {}) {
+  const { tx } = opts;
+  const dbQueryOne = tx.queryOne.bind(tx);
+  const dbQueryAll = tx.queryAll.bind(tx);
+  const dbRun = tx.run.bind(tx);
+
+  // Consistent order with workspace recalculation: workspace lock, then
+  // release lock, then row reads/writes. Same-session advisory locks are
+  // reentrant, so recalc may already hold the workspace lock.
+  await lockWorkspaceAlignment(tx, workspaceId);
+  await lockReleaseAlignment(tx, releaseId);
 
   const release = await dbQueryOne("SELECT * FROM releases WHERE id = $1", [releaseId]);
   if (!release) return null;
@@ -351,7 +632,7 @@ async function computeOutcomeAlignment(releaseId, workspaceId, opts = {}) {
   for (const r of preRows) preMap[r.signal_id] = r.value;
 
   const postRows = await dbQueryAll(
-    "SELECT signal_name, value, source, metadata_json FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
+    "SELECT id, signal_name, value, source, metadata_json FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
     [releaseId]
   );
   if (postRows.length === 0) return null;
@@ -360,8 +641,9 @@ async function computeOutcomeAlignment(releaseId, workspaceId, opts = {}) {
     "SELECT monitoring_start FROM vcs_monitoring_windows WHERE release_id = $1",
     [releaseId]
   );
-  const postMap = aggregateProductionObservations(postRows, {
-    monitoringStart: window?.monitoring_start || null
+  const { aggregated: postMap, includedIds } = aggregateProductionObservations(postRows, {
+    monitoringStart: window?.monitoring_start || null,
+    collectIncludedIds: true
   });
 
   const signalDeltas = {};
@@ -385,15 +667,16 @@ async function computeOutcomeAlignment(releaseId, workspaceId, opts = {}) {
     `
     INSERT INTO outcome_alignments
       (release_id, workspace_id, recommended_verdict, actual_outcome, alignment,
-       signal_deltas_json, outcome_criteria_json, over_block_suggestions_json, computed_at, updated_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       signal_deltas_json, outcome_criteria_json, over_block_suggestions_json, computed_at, updated_at, observation_ids_json)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
     ON CONFLICT(release_id) DO UPDATE SET
       actual_outcome              = excluded.actual_outcome,
       alignment                   = excluded.alignment,
       signal_deltas_json          = excluded.signal_deltas_json,
       outcome_criteria_json       = excluded.outcome_criteria_json,
       over_block_suggestions_json = excluded.over_block_suggestions_json,
-      updated_at                  = excluded.updated_at
+      updated_at                  = excluded.updated_at,
+      observation_ids_json        = excluded.observation_ids_json
   `,
     [
       releaseId,
@@ -405,20 +688,31 @@ async function computeOutcomeAlignment(releaseId, workspaceId, opts = {}) {
       JSON.stringify(criteria_triggers),
       JSON.stringify(overBlockSuggestions),
       ts,
-      ts
+      ts,
+      JSON.stringify(includedIds)
     ]
   );
 
-  const result = {
+  return {
     recommendedVerdict,
     actualOutcome,
     alignment,
     signalDeltas,
     criteria_triggers,
-    overBlockSuggestions
+    overBlockSuggestions,
+    observation_ids: includedIds
   };
+}
 
-  if (!suppressEffects && ["MISS", "CAUTIOUS"].includes(alignment)) {
+async function computeOutcomeAlignment(releaseId, workspaceId, opts = {}) {
+  const { suppressEffects = false, tx = null } = opts;
+  await assertProductionEnvelopeSchema();
+
+  const result = tx
+    ? await computeOutcomeAlignmentLocked(releaseId, workspaceId, { tx })
+    : await transaction((innerTx) => computeOutcomeAlignmentLocked(releaseId, workspaceId, { tx: innerTx }));
+
+  if (!tx && result && !suppressEffects && ["MISS", "CAUTIOUS"].includes(result.alignment)) {
     try {
       await runPostAlignmentEffects(releaseId, workspaceId, result);
     } catch (err) {
@@ -705,22 +999,43 @@ async function getWorkspaceProductionHealth(workspaceId) {
       outcome_criteria: safeJsonParse(a.outcome_criteria_json, []),
       over_block_suggestions: safeJsonParse(a.over_block_suggestions_json, []),
       computed_at: a.computed_at,
-      signal_deltas: safeJsonParse(a.signal_deltas_json, {})
+      signal_deltas: safeJsonParse(a.signal_deltas_json, {}),
+      observation_ids: safeJsonParse(a.observation_ids_json, null)
     }))
   };
 }
 
-async function getProductionObservations(releaseId) {
+async function getProductionObservations(releaseId, opts = {}) {
+  await assertProductionEnvelopeSchema();
   const rows = await queryAll(
     `
-    SELECT signal_name, value, observed_at, source, metadata_json
+    SELECT id, release_id, workspace_id, signal_name, value, observed_at, source, metadata_json,
+           created_at, envelope_json, batch_id
     FROM production_observations
     WHERE release_id = $1
-    ORDER BY observed_at ASC
+    ORDER BY observed_at ASC, id ASC
   `,
     [releaseId]
   );
-  return rows.map((r) => ({ ...r, metadata: safeJsonParse(r.metadata_json, null) }));
+  return rows.map((r) => {
+    const envelope = presentEnvelope(
+      { ...r, metadata: safeJsonParse(r.metadata_json, null) },
+      { auth: opts.auth || null }
+    );
+    return {
+      id: observationIdString(r.id),
+      signal_name: r.signal_name,
+      value: r.value,
+      observed_at: r.observed_at,
+      source: r.source,
+      metadata: safeJsonParse(r.metadata_json, null),
+      created_at: r.created_at,
+      batch_id: r.batch_id || envelope.batch_id || null,
+      origin_class: envelope.provenance?.origin_class || null,
+      envelope,
+      links: observationResponseLinks(r.release_id || releaseId)
+    };
+  });
 }
 
 async function setIncidentRef(releaseId, workspaceId, incidentRef) {
@@ -781,6 +1096,8 @@ function computeFalseCertificationRatePct(misses, scoredAlignments) {
 module.exports = {
   ingestProductionSignals,
   computeOutcomeAlignment,
+  ensureReleaseAlignmentCurrent,
+  alignmentNeedsObservationRecompute,
   computeProductionAdjustment,
   getProductionAdjustment,
   getWorkspaceProductionHealth,
@@ -791,6 +1108,7 @@ module.exports = {
   deriveActualOutcome,
   deriveAlignment,
   aggregateProductionObservations,
+  assertProductionEnvelopeSchema,
   isValidObservationValue,
   RUNTIME_OUTCOME_CRITERIA,
   VCS_INCIDENT_CRITERIA,

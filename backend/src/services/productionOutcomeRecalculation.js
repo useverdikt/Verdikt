@@ -13,8 +13,10 @@
  * - Post-alignment side effects (Slack nudges, calibration auto-apply) are suppressed.
  * - Historical `THRESHOLD_SUGGESTION_APPLIED` rows caused by false CAUTIOUS
  *   outcomes are identified and reported, never automatically reversed.
- * - Mutations run per-workspace under `pg_advisory_xact_lock(hashtext(workspaceId))`
- *   and append a hash-chained `PRODUCTION_ALIGNMENTS_RECOMPUTED` audit event.
+ * - Mutations run per-workspace under `pg_advisory_xact_lock(hashtext(workspaceId))`,
+ *   then per-release `prod_align:<releaseId>` locks in sorted release order,
+ *   then row locks. Live alignment uses the same workspace-then-release order.
+ *   Recalc appends a hash-chained `PRODUCTION_ALIGNMENTS_RECOMPUTED` audit event.
  */
 
 const { queryAll, queryOne, transaction } = require("../database");
@@ -228,6 +230,21 @@ async function recomputeWorkspaceProductionAlignments(workspaceId, opts = {}) {
 
   return transactionFn(async (tx) => {
     await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [workspaceId]);
+
+    const lockReleaseRows = await tx.queryAll(
+      `
+      SELECT release_id FROM (
+        SELECT release_id FROM outcome_alignments WHERE workspace_id = $1
+        UNION
+        SELECT release_id FROM production_observations WHERE workspace_id = $1
+      ) locked
+      ORDER BY release_id ASC
+    `,
+      [workspaceId]
+    );
+    for (const row of lockReleaseRows) {
+      await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`prod_align:${row.release_id}`]);
+    }
 
     const priorAlignments = await tx.queryAll(
       `

@@ -8,6 +8,10 @@ const query = require("./query");
  */
 async function initDatabase() {
   await runMigrations();
+  // Envelope columns are required by V2 ingest/GET. Fail closed if 054 has not
+  // been applied — do not start application writes against a pre-V2 schema.
+  const { assertProductionEnvelopeSchema } = require("./productionEnvelopeSchema");
+  await assertProductionEnvelopeSchema();
 }
 
 module.exports = {
