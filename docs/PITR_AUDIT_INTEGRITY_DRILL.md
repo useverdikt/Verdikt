@@ -42,9 +42,10 @@ Authenticated alternative: `GET /api/workspaces/:workspaceId/audit/integrity`.
 
 ## Pass criteria
 
-- Process exit code `0`
-- `valid === true`
-- `tampered`, `broken_chain`, and `missing_hash` arrays empty
+- Process exit code `0` (`monitoring_ok === true`)
+- `valid === true`, `hashes_valid === true`, and `dag_valid === true`
+- `tampered`, `broken_chain`, `missing_hash`, `duplicate_hashes`, and `unexpected_forks` arrays empty
+- Historical pre-lock forks (if present in the workspace baseline) remain visible in `forks` with `linear_chain === false`; any new or altered fork fails monitoring
 - `total` / `ok` match the pre-drill baseline within expected drift (no new writes during the restore window)
 
 ## Failure response

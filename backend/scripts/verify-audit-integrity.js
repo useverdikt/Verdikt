@@ -33,7 +33,7 @@ async function main() {
   const result = await runAuditIntegrityCheck({ workspaceId, notify: true });
   console.log(JSON.stringify(result, null, 2));
   await closePool().catch(() => {});
-  process.exit(result.valid ? 0 : 1);
+  process.exit(result.monitoring_ok ? 0 : 1);
 }
 
 main().catch((err) => {

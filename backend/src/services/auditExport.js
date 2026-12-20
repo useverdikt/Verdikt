@@ -5,7 +5,7 @@ const { nowIso } = require("../lib/time");
 const { verifyAuditExportChain } = require("@useverdikt/shared/auditChain");
 const { getLatestPublicAnchor } = require("./auditAnchor");
 
-const EXPORT_VERSION = 1;
+const EXPORT_VERSION = 2;
 const PAGE_SIZE = 500;
 
 function csvCell(value) {
@@ -114,11 +114,19 @@ async function buildWorkspaceAuditExport(workspaceId, format = "json") {
     event_count: mapped.length,
     integrity_at_export: {
       valid: integrity.valid === true,
+      hashes_valid: integrity.hashes_valid === true,
+      dag_valid: integrity.dag_valid === true,
+      linear_chain: integrity.linear_chain === true,
       total: integrity.total,
       ok: integrity.ok,
       tampered: integrity.tampered?.length || 0,
       missing_hash: integrity.missing_hash?.length || 0,
-      broken_chain: integrity.broken_chain?.length || 0
+      broken_chain: integrity.broken_chain?.length || 0,
+      duplicate_hashes: integrity.duplicate_hashes?.length || 0,
+      fork_count: integrity.forks?.length || 0,
+      off_canonical_path_count: integrity.off_canonical_path_ids?.length || 0,
+      hash_formats: integrity.hash_formats,
+      canonical_tip: integrity.canonical_tip
     },
     chain_anchor: chainAnchor
   };

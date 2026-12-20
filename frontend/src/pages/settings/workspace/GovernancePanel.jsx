@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { apiFetchInit, resolveApiOrigin } from "../settingsClient.js";
 import { messageFromApiBody } from "../../../lib/apiErrorCopy.js";
+import { summarizeAuditIntegrity } from "../../../lib/auditIntegrityDisplay.js";
 
 export default function GovernancePanel({ section, wsId, toast }) {
   const [webhookUrl, setWebhookUrl] = useState("");
@@ -335,63 +336,113 @@ export default function GovernancePanel({ section, wsId, toast }) {
         </div>
         <div className="sblock-body">
           {integrityResult && !integrityResult.error && (() => {
-            const issueCount =
-              (integrityResult.tampered?.length || 0) +
-              (integrityResult.broken_chain?.length || 0) +
-              (integrityResult.missing_hash?.length || 0);
-            const ok = integrityResult.valid !== false && issueCount === 0;
+            const summary = summarizeAuditIntegrity(integrityResult);
+            if (!summary) return null;
+            const palette =
+              summary.tone === "valid_linear"
+                ? { bg: "rgba(16,185,129,0.07)", border: "rgba(16,185,129,0.2)", fg: "var(--green)", icon: "✓" }
+                : summary.tone === "valid_dag_forked"
+                  ? { bg: "rgba(245,158,11,0.08)", border: "rgba(245,158,11,0.25)", fg: "#f59e0b", icon: "⑂" }
+                  : { bg: "rgba(239,68,68,0.07)", border: "rgba(239,68,68,0.2)", fg: "#ef4444", icon: "⚠" };
+            const rows = [
+              { label: "Evidence valid", value: summary.valid ? "True" : "False" },
+              { label: "Hashes valid", value: summary.hashesValid ? "True" : "False" },
+              { label: "DAG valid", value: summary.dagValid ? "True" : "False" },
+              { label: "Linear chain", value: summary.linearChain ? "True" : "False" },
+              { label: "Historical forks", value: String(summary.forkCount) },
+              { label: "Off-canonical-path events", value: String(summary.offPathCount) },
+              {
+                label: "Hash formats",
+                value: `Node ${summary.hashFormats.node_json_stringify} • SQL-era ${summary.hashFormats.postgres_json_text}`
+              }
+            ];
             return (
-            <div
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 10,
-                padding: "10px 14px",
-                background: ok ? "rgba(16,185,129,0.07)" : "rgba(239,68,68,0.07)",
-                border: `1px solid ${ok ? "rgba(16,185,129,0.2)" : "rgba(239,68,68,0.2)"}`,
-                borderRadius: 8,
-                marginBottom: 12
-              }}
-            >
-              <span style={{ fontSize: 15 }}>{ok ? "✓" : "⚠"}</span>
-              <div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: ok ? "var(--green)" : "#ef4444" }}>
-                  {ok ? "All records verified" : `${issueCount} integrity issue(s) detected`}
+              <div style={{ marginBottom: 12 }}>
+                <div
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: "10px 14px",
+                    background: palette.bg,
+                    border: `1px solid ${palette.border}`,
+                    borderRadius: 8,
+                    marginBottom: 10
+                  }}
+                >
+                  <span style={{ fontSize: 15, color: palette.fg }}>{palette.icon}</span>
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 600, color: palette.fg }}>
+                      {summary.summaryHeading}
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--dim)", marginTop: 2 }}>
+                      {summary.summaryDetail}
+                    </div>
+                  </div>
                 </div>
-                <div style={{ fontSize: 12, color: "var(--dim)", marginTop: 2 }}>
-                  {integrityResult.ok}/{integrityResult.total} rows passed • {issueCount} failed
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
+                    gap: 8
+                  }}
+                >
+                  {rows.map((item) => (
+                    <div
+                      key={item.label}
+                      style={{
+                        padding: "8px 10px",
+                        border: "1px solid var(--border)",
+                        borderRadius: 6,
+                        background: "rgba(255,255,255,0.015)"
+                      }}
+                    >
+                      <div style={{ fontSize: 11, color: "var(--dim)", fontFamily: "var(--mono)" }}>{item.label}</div>
+                      <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--mid)", marginTop: 2 }}>
+                        {item.value}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
-            </div>
             );
           })()}
           {integrityResult?.error && <div style={{ color: "var(--red)", fontSize: 13, marginBottom: 12 }}>{integrityResult.error}</div>}
-          {integrityResult?.tampered?.length > 0 && (
-            <div style={{ overflowX: "auto", marginBottom: 12 }}>
-              <table style={{ width: "100%", borderCollapse: "collapse" }}>
-                <thead>
-                  <tr>
-                    <th style={HEAD}>Row ID</th>
-                    <th style={HEAD}>Event type</th>
-                    <th style={HEAD}>Created</th>
-                    <th style={HEAD}>Reason</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {integrityResult.tampered.map((r) => (
-                    <tr key={r.id}>
-                      <td style={CELL}>{r.id}</td>
-                      <td style={CELL}>
-                        <code style={{ fontSize: 11 }}>{r.event_type}</code>
-                      </td>
-                      <td style={CELL}>{r.created_at?.slice(0, 19)}</td>
-                      <td style={{ ...CELL, color: "#ef4444" }}>{r.reason}</td>
+          {(() => {
+            const issueRows = [
+              ...(integrityResult?.tampered || []),
+              ...(integrityResult?.broken_chain || []),
+              ...(integrityResult?.duplicate_hashes || []),
+              ...(integrityResult?.missing_hash || [])
+            ];
+            if (!issueRows.length) return null;
+            return (
+              <div style={{ overflowX: "auto", marginBottom: 12 }}>
+                <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                  <thead>
+                    <tr>
+                      <th style={HEAD}>Row ID</th>
+                      <th style={HEAD}>Event type</th>
+                      <th style={HEAD}>Created</th>
+                      <th style={HEAD}>Reason</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+                  </thead>
+                  <tbody>
+                    {issueRows.map((r, idx) => (
+                      <tr key={`${r.id}-${r.reason}-${idx}`}>
+                        <td style={CELL}>{r.id}</td>
+                        <td style={CELL}>
+                          <code style={{ fontSize: 11 }}>{r.event_type || "—"}</code>
+                        </td>
+                        <td style={CELL}>{r.created_at?.slice(0, 19) || "—"}</td>
+                        <td style={{ ...CELL, color: "#ef4444" }}>{r.reason}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          })()}
         </div>
         <div className="sblock-footer">
           <button type="button" className="btn-secondary" onClick={runIntegrityCheck} disabled={integrityLoading}>
