@@ -80,7 +80,7 @@ function deriveInferredOutcome(signals, windowClosed) {
     return "DEGRADED";
   }
   if (signals.vcs_investigating_prs > 0) return "INVESTIGATING";
-  if (windowClosed) return "HEALTHY";
+  if (windowClosed) return "NO_INCIDENT_FOUND";
   return "UNKNOWN";
 }
 
@@ -106,12 +106,12 @@ function buildFindingsSummary(findings, outcome) {
       `${findings.investigating_prs.length} open labelled PR(s) investigating: ${findings.investigating_prs.map((p) => `"${p.title.slice(0, 50)}"`).join(", ")}`
     );
   }
-  if (parts.length === 0) parts.push("No hotfixes, reverts, or incident PRs found");
+  if (parts.length === 0) parts.push("No reverts, hotfixes, or incident PRs found in VCS window");
   return `${outcome}: ${parts.join("; ")}`;
 }
 
-function shouldIngestSignals(signals, windowClosed) {
-  return hasConfirmedFindings(signals) || signals.vcs_investigating_prs > 0 || windowClosed;
+function shouldIngestSignals(signals, _windowClosed) {
+  return hasConfirmedFindings(signals) || signals.vcs_investigating_prs > 0;
 }
 
 module.exports = {

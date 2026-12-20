@@ -27,6 +27,7 @@ const LOOP_READINESS_SQL = `
            MAX(oa.computed_at) AS last_at
     FROM outcome_alignments oa
     JOIN eligible e ON e.id = oa.release_id
+    WHERE oa.alignment IN ('CORRECT', 'MISS', 'CAUTIOUS')
   )
   SELECT
     (SELECT COUNT(*) FROM releases WHERE workspace_id = $3) AS total_releases,

@@ -99,4 +99,15 @@ describe("vcsFindings integrity-first", () => {
     });
     assert.equal(deriveInferredOutcome(signals, false), "INCIDENT");
   });
+
+  it("closed silent window yields NO_INCIDENT_FOUND and does not ingest health observations", () => {
+    const signals = findingsToSignals({
+      revert_commits: [],
+      hotfix_commits: [],
+      incident_prs_merged: [],
+      investigating_prs: []
+    });
+    assert.equal(deriveInferredOutcome(signals, true), "NO_INCIDENT_FOUND");
+    assert.equal(shouldIngestSignals(signals, true), false);
+  });
 });

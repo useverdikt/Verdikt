@@ -15,11 +15,12 @@ const WINDOW_STATUS_META = {
   error:     { color: "#ef4444", label: "Scan error",           icon: "✗" }
 };
 const INFERRED_OUTCOME_META = {
-  HEALTHY:  { color: "#22c87a", icon: "✓" },
-  DEGRADED: { color: "#f5a623", icon: "⚠" },
-  INCIDENT: { color: "#ef4444", icon: "✗" },
-  INVESTIGATING: { color: "#a78bfa", icon: "◎" },
-  UNKNOWN:  { color: "#7a788b", icon: "?" }
+  NO_INCIDENT_FOUND: { color: "#7a788b", icon: "✓", label: "No Git incident found" },
+  HEALTHY:           { color: "#7a788b", icon: "✓", label: "No Git incident found" },
+  DEGRADED:          { color: "#f5a623", icon: "⚠", label: "DEGRADED" },
+  INCIDENT:          { color: "#ef4444", icon: "✗", label: "INCIDENT" },
+  INVESTIGATING:     { color: "#a78bfa", icon: "◎", label: "INVESTIGATING" },
+  UNKNOWN:           { color: "#7a788b", icon: "?", label: "UNKNOWN" }
 };
 
 export function VcsMonitorPanel({ wsId }) {
@@ -77,8 +78,9 @@ export function VcsMonitorPanel({ wsId }) {
       </div>
       <div style={{ marginBottom: 16, padding: "10px 14px", borderRadius: 8, background: C.raise, border: `1px solid ${C.border}`, fontSize: 12, color: C.muted, lineHeight: 1.6 }}>
         <strong style={{ color: C.text }}>How this works:</strong> After each prod merge, Verdikt opens a 2-hour window on your connected repo.
-        <strong style={{ color: C.text }}> Confirmed</strong> signals require impact on <code>main</code> (merged incident PR, revert, or hotfix commit).
+        <strong style={{ color: C.text }}> Confirmed</strong> Git signals require impact on <code>main</code> (merged incident PR, revert, or hotfix commit).
         Open labelled PRs are <strong style={{ color: C.text }}>investigating</strong> only — they do not trigger MISS on their own.
+        A window with <strong style={{ color: C.text }}>no Git incident found</strong> does not classify production as <code>HEALTHY</code> without runtime telemetry.
       </div>
 
       {loading && !data ? <Spinner /> : error ? (
@@ -91,7 +93,7 @@ export function VcsMonitorPanel({ wsId }) {
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(100px, 1fr))", gap: 8, marginBottom: 16 }}>
             {[
               { label: "Total monitored", value: data.total, color: C.text },
-              { label: "Healthy (no activity)", value: byOutcome.HEALTHY ?? 0, color: C.green },
+              { label: "No Git incident found", value: (byOutcome.NO_INCIDENT_FOUND ?? 0) + (byOutcome.HEALTHY ?? 0), color: C.muted },
               { label: "Degraded (hotfix)", value: byOutcome.DEGRADED ?? 0, color: C.amber },
               { label: "Investigating (open PR)", value: byOutcome.INVESTIGATING ?? 0, color: "#a78bfa" },
               { label: "Incident (revert / merged)", value: byOutcome.INCIDENT ?? 0, color: C.red },
@@ -134,7 +136,7 @@ export function VcsMonitorPanel({ wsId }) {
                       <td style={tdStyle}>
                         {om ? (
                           <span style={{ color: om.color, fontWeight: 700, fontSize: 12, fontFamily: C.mono }}>
-                            {om.icon} {w.inferred_outcome}
+                            {om.icon} {om.label || w.inferred_outcome}
                           </span>
                         ) : (
                           <span style={{ color: C.dim, fontSize: 11 }}>—</span>
@@ -155,7 +157,9 @@ export function VcsMonitorPanel({ wsId }) {
                               </span>
                             );
                           })}
-                          {sigs.vcs_healthy === 1 && <span style={{ fontSize: 10, color: C.green, fontFamily: C.mono }}>no activity</span>}
+                          {(sigs.vcs_healthy === 1 || (w.status === "complete" && Object.entries(sigs).every(([k, v]) => k === "vcs_healthy" || !v))) && (
+                            <span style={{ fontSize: 10, color: C.dim, fontFamily: C.mono }}>no Git incident found</span>
+                          )}
                           {Object.keys(sigs).length === 0 && <span style={{ color: C.dim, fontSize: 11 }}>not yet scanned</span>}
                         </div>
                       </td>

@@ -22,7 +22,7 @@ function OutcomeCriteriaCard({ criteria }) {
       </div>
       <div style={{ fontSize: 11, color: C.muted, marginBottom: 10, lineHeight: 1.5 }}>
         These are the exact thresholds used to classify post-deploy signals as HEALTHY / DEGRADED / INCIDENT.
-        <br />The most severe rule that fires wins. Signal names must match exactly.
+        <br />The most severe rule that fires wins. <code>HEALTHY</code> requires at least one valid runtime metric within thresholds; VCS silence remains <code>UNKNOWN</code>. Signal names must match exactly.
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         {Object.entries(criteria).map(([sig, rules]) => (
@@ -68,7 +68,7 @@ function VcsObservationDetail({ signal_deltas = {} }) {
       ))}
       {signal_deltas.vcs_healthy?.post != null ? (
         <div style={{ fontSize: 11, color: C.dim, marginTop: 4 }}>
-          VCS monitoring window closed with no degradation signals.
+          VCS monitoring window closed — no Git incident found (not runtime health telemetry).
         </div>
       ) : null}
     </div>
@@ -167,9 +167,9 @@ export function ProductionHealthPanel({ wsId, prodObservationEnabled, suppressPr
           <div style={{ padding: "14px 16px", borderRadius: 10, background: C.raise, border: `1px solid ${C.border}`, marginBottom: 14 }}>
             <div style={{ fontSize: 13, fontWeight: 700, color: C.text, marginBottom: 6 }}>Waiting for first alignment</div>
             <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.7 }}>
-              Production data is collected <strong style={{ color: C.text }}>automatically</strong> once a VCS integration is connected —
-              Verdikt monitors your GitHub/GitLab repo for reverts, hotfixes, and incident PRs after each certified release.
-              No pipeline changes needed.
+              VCS monitoring automatically detects Git incident-response signals (reverts, hotfixes, merged incident PRs) after each certified release.
+              To classify releases as <strong style={{ color: C.text }}>HEALTHY</strong> and score prediction accuracy, post runtime telemetry (error rate, latency, or eval scores) to{" "}
+              <code>POST /api/releases/:releaseId/production-signals</code>.
             </div>
             <div style={{ marginTop: 10, fontSize: 11, color: C.dim }}>
               → Check the{" "}

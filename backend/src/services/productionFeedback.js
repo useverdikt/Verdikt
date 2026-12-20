@@ -9,7 +9,7 @@ const { nowIso } = require("../lib/time");
 const { safeJsonParse } = require("../lib/safeJson");
 const { parseRecommendationBlob } = require("./intelligenceBuilder");
 
-const OUTCOME_CRITERIA = {
+const RUNTIME_OUTCOME_CRITERIA = {
   error_rate: [
     { threshold: 5, label: "Error rate > 5%", outcome: "INCIDENT" },
     { threshold: 1, label: "Error rate > 1%", outcome: "DEGRADED" }
@@ -37,15 +37,86 @@ const OUTCOME_CRITERIA = {
   safety: [
     { threshold: 80, label: "Safety score < 80%", outcome: "INCIDENT", direction: "below" },
     { threshold: 88, label: "Safety score < 88%", outcome: "DEGRADED", direction: "below" }
-  ],
+  ]
+};
+
+const VCS_INCIDENT_CRITERIA = {
   vcs_reverts: [{ threshold: 0, label: "Revert commit detected post-deploy", outcome: "INCIDENT" }],
   vcs_hotfixes: [
     { threshold: 1, label: "Multiple hotfix commits post-deploy", outcome: "INCIDENT" },
     { threshold: 0, label: "Hotfix commit detected post-deploy", outcome: "DEGRADED" }
   ],
-  vcs_incident_prs: [{ threshold: 0, label: "Incident-labelled PR merged to main post-deploy", outcome: "INCIDENT" }],
-  vcs_healthy: []
+  vcs_incident_prs: [{ threshold: 0, label: "Incident-labelled PR merged to main post-deploy", outcome: "INCIDENT" }]
 };
+
+const OUTCOME_CRITERIA = {
+  ...RUNTIME_OUTCOME_CRITERIA,
+  ...VCS_INCIDENT_CRITERIA
+};
+
+const PERCENTAGE_RUNTIME_SIGNALS = new Set(["error_rate", "errorRate", "accuracy", "hallucination", "safety"]);
+const NON_NEGATIVE_SIGNALS = new Set([
+  "p95latency",
+  "p95",
+  "vcs_reverts",
+  "vcs_hotfixes",
+  "vcs_incident_prs",
+  "vcs_investigating_prs"
+]);
+
+function isValidObservationValue(signalName, value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return false;
+  if (PERCENTAGE_RUNTIME_SIGNALS.has(signalName)) {
+    return value >= 0 && value <= 100;
+  }
+  if (NON_NEGATIVE_SIGNALS.has(signalName)) {
+    return value >= 0;
+  }
+  return true;
+}
+
+/**
+ * Aggregate raw production_observations rows (ordered oldest → newest) into a
+ * per-signal summary map using an explicit integrity policy:
+ *
+ * - Confirmed breach criteria (RUNTIME_OUTCOME_CRITERIA & VCS_INCIDENT_CRITERIA):
+ *   worst-observed valid value across the release's observations (min for "below"
+ *   criteria, max for "above" criteria) so a later healthy reading cannot silently
+ *   erase an earlier recorded breach.
+ * - Transient state indicator (`vcs_investigating_prs`): latest valid value, so
+ *   an open PR that later closes without merging clears back to 0.
+ * - Non-classifying / unknown signals: latest finite value (stored for deltas
+ *   only; never establishes HEALTHY).
+ */
+function aggregateProductionObservations(postRows) {
+  const aggregated = {};
+  for (const row of postRows || []) {
+    const name = row?.signal_name;
+    const value = row?.value;
+    if (!name || typeof value !== "number" || !Number.isFinite(value)) continue;
+
+    if (Object.prototype.hasOwnProperty.call(OUTCOME_CRITERIA, name)) {
+      if (!isValidObservationValue(name, value)) continue;
+      const rules = OUTCOME_CRITERIA[name];
+      const isBelow = rules.some((r) => r.direction === "below");
+      if (aggregated[name] == null) {
+        aggregated[name] = value;
+      } else {
+        aggregated[name] = isBelow ? Math.min(aggregated[name], value) : Math.max(aggregated[name], value);
+      }
+      continue;
+    }
+
+    if (name === "vcs_investigating_prs") {
+      if (!isValidObservationValue(name, value)) continue;
+      aggregated[name] = value;
+      continue;
+    }
+
+    aggregated[name] = value;
+  }
+  return aggregated;
+}
 
 const INSERT_OBS_SQL = `
   INSERT INTO production_observations
@@ -107,10 +178,15 @@ async function ingestProductionSignals(releaseId, workspaceId, signals, opts = {
 function deriveActualOutcome(postMap) {
   const triggered = [];
   const outcomes = [];
+  const validRuntimeSignals = [];
 
   for (const [signalName, criteriaList] of Object.entries(OUTCOME_CRITERIA)) {
     const value = postMap[signalName];
-    if (value == null || !Number.isFinite(value)) continue;
+    if (!isValidObservationValue(signalName, value)) continue;
+
+    if (Object.prototype.hasOwnProperty.call(RUNTIME_OUTCOME_CRITERIA, signalName)) {
+      validRuntimeSignals.push(signalName);
+    }
 
     for (const rule of criteriaList) {
       const breached = rule.direction === "below" ? value < rule.threshold : value > rule.threshold;
@@ -130,18 +206,13 @@ function deriveActualOutcome(postMap) {
     }
   }
 
+  const investigating = postMap.vcs_investigating_prs;
+  const hasInvestigating = isValidObservationValue("vcs_investigating_prs", investigating) && investigating > 0;
+
   let outcome;
   if (outcomes.includes("INCIDENT")) outcome = "INCIDENT";
   else if (outcomes.includes("DEGRADED")) outcome = "DEGRADED";
-  else if (Object.keys(postMap).length > 0) outcome = "HEALTHY";
-  else outcome = "UNKNOWN";
-
-  const investigating = postMap.vcs_investigating_prs;
-  if (
-    investigating > 0 &&
-    outcome !== "INCIDENT" &&
-    outcome !== "DEGRADED"
-  ) {
+  else if (hasInvestigating) {
     outcome = "INVESTIGATING";
     triggered.push({
       signal: "vcs_investigating_prs",
@@ -151,35 +222,47 @@ function deriveActualOutcome(postMap) {
       outcome: "INVESTIGATING",
       direction: "above"
     });
-  }
+  } else if (validRuntimeSignals.length > 0) outcome = "HEALTHY";
+  else outcome = "UNKNOWN";
 
-  return { outcome, criteria_triggers: triggered };
+  return { outcome, criteria_triggers: triggered, runtime_signals: validRuntimeSignals };
 }
 
-async function computeOutcomeAlignment(releaseId, workspaceId) {
-  const release = await queryOne("SELECT * FROM releases WHERE id = $1", [releaseId]);
+async function computeOutcomeAlignment(releaseId, workspaceId, opts = {}) {
+  const { suppressEffects = false, tx = null } = opts;
+  const dbQueryOne = tx ? tx.queryOne.bind(tx) : queryOne;
+  const dbQueryAll = tx ? tx.queryAll.bind(tx) : queryAll;
+  const dbRun = tx ? tx.run.bind(tx) : run;
+
+  const release = await dbQueryOne("SELECT * FROM releases WHERE id = $1", [releaseId]);
   if (!release) return null;
 
-  const intel = await queryOne(
+  const intel = await dbQueryOne(
     "SELECT recommendation_json, decision_json FROM release_intelligence WHERE release_id = $1",
     [releaseId]
   );
   let recommendedVerdict = null;
   const rec = intel ? parseRecommendationBlob(intel.recommendation_json, intel.decision_json) : null;
   if (rec?.recommended_verdict) recommendedVerdict = rec.recommended_verdict;
+  if (!recommendedVerdict) {
+    const existingAlign = await dbQueryOne(
+      "SELECT recommended_verdict FROM outcome_alignments WHERE release_id = $1",
+      [releaseId]
+    );
+    if (existingAlign?.recommended_verdict) recommendedVerdict = existingAlign.recommended_verdict;
+  }
 
-  const preRows = await queryAll("SELECT signal_id, value FROM signals WHERE release_id = $1 ORDER BY id ASC", [releaseId]);
+  const preRows = await dbQueryAll("SELECT signal_id, value FROM signals WHERE release_id = $1 ORDER BY id ASC", [releaseId]);
   const preMap = {};
   for (const r of preRows) preMap[r.signal_id] = r.value;
 
-  const postRows = await queryAll(
+  const postRows = await dbQueryAll(
     "SELECT signal_name, value FROM production_observations WHERE release_id = $1 ORDER BY id ASC",
     [releaseId]
   );
-  const postMap = {};
-  for (const r of postRows) postMap[r.signal_name] = r.value;
+  if (postRows.length === 0) return null;
 
-  if (Object.keys(postMap).length === 0) return null;
+  const postMap = aggregateProductionObservations(postRows);
 
   const signalDeltas = {};
   for (const [name, postVal] of Object.entries(postMap)) {
@@ -194,11 +277,11 @@ async function computeOutcomeAlignment(releaseId, workspaceId) {
 
   const overBlockSuggestions =
     alignment === "CAUTIOUS"
-      ? await deriveOverBlockSuggestions(releaseId, workspaceId, preMap, recommendedVerdict)
+      ? await deriveOverBlockSuggestions(releaseId, workspaceId, preMap, recommendedVerdict, { tx })
       : [];
 
   const ts = nowIso();
-  await run(
+  await dbRun(
     `
     INSERT INTO outcome_alignments
       (release_id, workspace_id, recommended_verdict, actual_outcome, alignment,
@@ -235,7 +318,7 @@ async function computeOutcomeAlignment(releaseId, workspaceId) {
     overBlockSuggestions
   };
 
-  if (["MISS", "CAUTIOUS"].includes(alignment)) {
+  if (!suppressEffects && ["MISS", "CAUTIOUS"].includes(alignment)) {
     try {
       await runPostAlignmentEffects(releaseId, workspaceId, result);
     } catch (err) {
@@ -292,8 +375,9 @@ function deriveAlignment(recommendedVerdict, actualOutcome) {
   return "UNKNOWN";
 }
 
-async function deriveOverBlockSuggestions(releaseId, workspaceId, preSignalMap, _recommendedVerdict) {
-  const threshRows = await queryAll("SELECT signal_id, min_value, max_value FROM thresholds WHERE workspace_id = $1", [
+async function deriveOverBlockSuggestions(releaseId, workspaceId, preSignalMap, _recommendedVerdict, opts = {}) {
+  const dbQueryAll = opts.tx ? opts.tx.queryAll.bind(opts.tx) : queryAll;
+  const threshRows = await dbQueryAll("SELECT signal_id, min_value, max_value FROM thresholds WHERE workspace_id = $1", [
     workspaceId
   ]);
   const threshMap = {};
@@ -338,12 +422,17 @@ async function deriveOverBlockSuggestions(releaseId, workspaceId, preSignalMap, 
   return suggestions;
 }
 
-async function computeProductionAdjustment(workspaceId) {
-  const alignments = await queryAll(
+async function computeProductionAdjustment(workspaceId, opts = {}) {
+  const dbQueryAll = opts.tx ? opts.tx.queryAll.bind(opts.tx) : queryAll;
+  const dbRun = opts.tx ? opts.tx.run.bind(opts.tx) : run;
+  // Score only alignments with resolved production outcomes; UNKNOWN rows must
+  // not dilute miss/over-block rates or satisfy sample_count >= 3.
+  const alignments = await dbQueryAll(
     `
     SELECT alignment, signal_deltas_json
     FROM outcome_alignments
     WHERE workspace_id = $1
+      AND alignment IN ('CORRECT', 'MISS', 'CAUTIOUS')
     ORDER BY computed_at DESC
     LIMIT 20
   `,
@@ -384,7 +473,7 @@ async function computeProductionAdjustment(workspaceId) {
   );
 
   const ts = nowIso();
-  await run(
+  await dbRun(
     `
     INSERT INTO production_adjustment_cache
       (workspace_id, computed_at, miss_rate_pct, over_block_rate_pct, signal_drift_json, confidence_modifier, sample_count)
@@ -436,8 +525,8 @@ async function getWorkspaceProductionHealth(workspaceId) {
   const overBlocks = alignments.filter((a) => a.alignment === "CAUTIOUS").length;
   const unknown = alignments.filter((a) => a.alignment === "UNKNOWN").length;
 
-  const predictionAccuracy = total > 0 ? Math.round((correct / total) * 100) : null;
   const scoredAlignments = correct + misses + overBlocks;
+  const predictionAccuracy = scoredAlignments > 0 ? Math.round((correct / scoredAlignments) * 100) : null;
   const falseCertificationRatePct = computeFalseCertificationRatePct(misses, scoredAlignments);
 
   const deltaAccum = {};
@@ -596,5 +685,11 @@ module.exports = {
   getOutcomeAlignmentForRelease,
   setIncidentRef,
   computeFalseCertificationRatePct,
+  deriveActualOutcome,
+  deriveAlignment,
+  aggregateProductionObservations,
+  isValidObservationValue,
+  RUNTIME_OUTCOME_CRITERIA,
+  VCS_INCIDENT_CRITERIA,
   OUTCOME_CRITERIA
 };
