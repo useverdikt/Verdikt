@@ -1,0 +1,152 @@
+# Proofline advisory verification pilot.
+# Runs alongside existing CI without blocking merges while calibrating risk and evidence quality.
+name: Proofline (Advisory)
+
+on:
+  pull_request:
+  pull_request_review:
+    types: [submitted, dismissed]
+
+concurrency:
+  group: proofline-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  BASE_REF: ${{ github.event.pull_request.base.ref }}
+  PROOFLINE_SPEC: "https://github.com/useverdikt/proofline/releases/download/v0.2.0/proofline-0.2.0.tgz"
+
+jobs:
+  verify:
+    name: Proofline verify (PR code)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: verdikt_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d verdikt_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/verdikt_test
+      TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/verdikt_test
+      GEMINI_API_KEY: unit-test-stub-gemini-key-not-for-production-use
+      GEMINI_LIVE_TEST: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Proofline outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --no-save --no-package-lock --ignore-scripts --prefix "$RUNNER_TEMP/proofline" "$PROOFLINE_SPEC"
+          echo "$RUNNER_TEMP/proofline/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Install package dependencies (matching CI)
+        run: |
+          npm --prefix backend ci --ignore-workspaces
+          npm --prefix frontend ci --ignore-workspaces
+          npm --prefix mcp ci --ignore-workspaces
+
+      - name: Run Proofline full verification (advisory)
+        continue-on-error: true
+        run: proofline verify --full --keep-going --base "origin/$BASE_REF"
+
+      - name: Run Proofline merged-tree verification (advisory)
+        continue-on-error: true
+        run: proofline verify --merged --keep-going --base "origin/$BASE_REF"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proofline-evidence
+          include-hidden-files: true
+          if-no-files-found: ignore
+          path: |
+            .proofline/results
+            .proofline/logs
+            .proofline/merged.json
+            .proofline/history.jsonl
+
+  gate:
+    name: Proofline gate & evidence report (advisory)
+    needs: verify
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Base branch checkout (trusted)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Pull request checkout (data only; nothing in it is executed)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Proofline outside the checkouts
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --no-save --no-package-lock --ignore-scripts --prefix "$RUNNER_TEMP/proofline" "$PROOFLINE_SPEC"
+          echo "$RUNNER_TEMP/proofline/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Discard any .proofline state shipped in the PR
+        run: rm -rf pr/.proofline
+
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: proofline-evidence
+          path: pr/.proofline
+
+      - name: Copy PR title & description as product intent
+        working-directory: pr
+        run: proofline intent --from-pr || true
+
+      - name: Evaluate gate & publish evidence summary (advisory)
+        working-directory: pr
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          proofline status --base "origin/$BASE_REF"
+          echo "---"
+          proofline plan --base "origin/$BASE_REF"
+          echo "---"
+          proofline gate --github --base "origin/$BASE_REF"
+          GATE_EXIT=$?
+          echo "Proofline advisory gate exit code: $GATE_EXIT (0=merge, 1=blocked, 3=needs-agent-review, 4=needs-human)"
+          {
+            echo "# Proofline Verification Evidence (Advisory)"
+            echo ""
+            echo "_Advisory mode: this workflow reports Proofline's verdict without blocking merges while calibrating._"
+            echo ""
+            proofline evidence --base "origin/$BASE_REF"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0

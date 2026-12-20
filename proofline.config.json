@@ -1,0 +1,155 @@
+{
+  "version": 1,
+  "baseBranch": "main",
+  "featureMap": {
+    "dir": "docs/proofline/features",
+    "sourceGlobs": [
+      "backend/src/**",
+      "frontend/src/**",
+      "mcp/src/**",
+      "shared/**"
+    ],
+    "testGlobs": [
+      "backend/test/**",
+      "frontend/**/*.test.*",
+      "mcp/test/**"
+    ]
+  },
+  "checks": [
+    {
+      "id": "feature-map",
+      "layer": "static",
+      "method": "static",
+      "command": "proofline map lint",
+      "when": { "paths": ["docs/proofline/**"] },
+      "timeoutSec": 60
+    },
+    {
+      "id": "backend-lint",
+      "layer": "static",
+      "method": "static",
+      "command": "([ -d backend/node_modules ] || npm --prefix backend ci --ignore-workspaces --prefer-offline --no-audit) && npm --prefix backend run lint",
+      "when": { "paths": ["backend/**"] },
+      "timeoutSec": 180
+    },
+    {
+      "id": "frontend-lint",
+      "layer": "static",
+      "method": "static",
+      "command": "([ -d frontend/node_modules ] || npm --prefix frontend ci --ignore-workspaces --prefer-offline --no-audit) && npm --prefix frontend run lint",
+      "when": { "paths": ["frontend/**"] },
+      "timeoutSec": 180
+    },
+    {
+      "id": "migration-parity",
+      "layer": "migrate",
+      "method": "contract",
+      "command": "node scripts/check-migration-parity.js",
+      "when": {
+        "paths": [
+          "backend/migrations/**",
+          "supabase/migrations/**",
+          "scripts/check-migration-parity.js"
+        ]
+      },
+      "timeoutSec": 60
+    },
+    {
+      "id": "backend-tests",
+      "layer": "focused",
+      "method": "integration",
+      "command": "([ -d backend/node_modules ] || npm --prefix backend ci --ignore-workspaces --prefer-offline --no-audit) && npm --prefix backend test",
+      "when": { "paths": ["backend/**", "shared/**"] },
+      "timeoutSec": 300
+    },
+    {
+      "id": "frontend-tests",
+      "layer": "focused",
+      "method": "unit",
+      "command": "([ -d frontend/node_modules ] || npm --prefix frontend ci --ignore-workspaces --prefer-offline --no-audit) && npm --prefix frontend test",
+      "when": { "paths": ["frontend/**", "shared/**"] },
+      "timeoutSec": 180
+    },
+    {
+      "id": "mcp-tests",
+      "layer": "focused",
+      "method": "unit",
+      "command": "([ -d mcp/node_modules ] || npm --prefix mcp ci --ignore-workspaces --prefer-offline --no-audit) && npm --prefix mcp test",
+      "when": { "paths": ["mcp/**", "shared/**"] },
+      "timeoutSec": 120
+    },
+    {
+      "id": "frontend-build",
+      "layer": "full",
+      "method": "static",
+      "command": "([ -d frontend/node_modules ] || npm --prefix frontend ci --ignore-workspaces --prefer-offline --no-audit) && VITE_API_BASE=https://api.example.invalid npm --prefix frontend run build",
+      "when": { "paths": ["frontend/**", "shared/**"] },
+      "timeoutSec": 240
+    }
+  ],
+  "risk": {
+    "unmappedTier": "low",
+    "rules": [
+      {
+        "paths": ["backend/migrations/**", "supabase/migrations/**"],
+        "tier": "high",
+        "reason": "database schema or migration change"
+      },
+      {
+        "paths": ["backend/src/**"],
+        "tier": "medium",
+        "reason": "backend API or gate engine change"
+      },
+      {
+        "paths": ["package.json", "backend/package.json", "frontend/package.json", "mcp/package.json"],
+        "tier": "medium",
+        "reason": "dependency change"
+      }
+    ]
+  },
+  "policy": {
+    "low": {
+      "requiredLayers": ["static", "focused"],
+      "requireIntent": false,
+      "requireRuntimeEvidence": false,
+      "requireCoverage": false,
+      "requireMergedCheck": false,
+      "agentReviews": 0,
+      "humanApproval": false
+    },
+    "medium": {
+      "requiredLayers": ["static", "focused", "migrate", "full"],
+      "requireIntent": false,
+      "requireRuntimeEvidence": false,
+      "requireCoverage": false,
+      "requireMergedCheck": true,
+      "agentReviews": 0,
+      "humanApproval": false
+    },
+    "high": {
+      "requiredLayers": ["static", "focused", "migrate", "full"],
+      "requireIntent": true,
+      "requireRuntimeEvidence": false,
+      "requireCoverage": false,
+      "requireMergedCheck": true,
+      "agentReviews": 0,
+      "humanApproval": true
+    },
+    "critical": {
+      "requiredLayers": ["static", "focused", "migrate", "full"],
+      "requireIntent": true,
+      "requireRuntimeEvidence": false,
+      "requireCoverage": false,
+      "requireMergedCheck": true,
+      "agentReviews": 0,
+      "humanApproval": true
+    }
+  },
+  "mergeCheck": {
+    "layers": ["static", "focused", "migrate"]
+  },
+  "review": {
+    "reviewers": [],
+    "blockingSeverities": ["critical", "high"]
+  }
+}

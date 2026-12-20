@@ -30,3 +30,6 @@ docs/AGENT_SPECS.md
 docs/VERDICT_ENGINE_CONTRACT.md
 docs/verdikt-verdict-engine-contract.md
 docs/partners/
+
+# Proofline local verification state
+.proofline/
