@@ -18,6 +18,10 @@ permissions:
 env:
   BASE_REF: ${{ github.event.pull_request.base.ref }}
   PROOFLINE_SPEC: "https://github.com/useverdikt/proofline/releases/download/v0.2.0/proofline-0.2.0.tgz"
+  GIT_AUTHOR_NAME: "proofline-ci"
+  GIT_AUTHOR_EMAIL: "proofline-ci@users.noreply.github.com"
+  GIT_COMMITTER_NAME: "proofline-ci"
+  GIT_COMMITTER_EMAIL: "proofline-ci@users.noreply.github.com"
 
 jobs:
   verify:
@@ -127,12 +131,17 @@ jobs:
 
       - name: Copy PR title & description as product intent
         working-directory: pr
-        run: proofline intent --from-pr || true
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          rm -rf .proofline/approvals .proofline/reviews .proofline/intent.md
+          proofline intent --from-pr
 
       - name: Evaluate gate & publish evidence summary (advisory)
         working-directory: pr
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set +e
           proofline status --base "origin/$BASE_REF"
@@ -147,6 +156,6 @@ jobs:
             echo ""
             echo "_Advisory mode: this workflow reports Proofline's verdict without blocking merges while calibrating._"
             echo ""
-            proofline evidence --base "origin/$BASE_REF"
+            proofline evidence --github --base "origin/$BASE_REF"
           } >> "$GITHUB_STEP_SUMMARY"
           exit 0
