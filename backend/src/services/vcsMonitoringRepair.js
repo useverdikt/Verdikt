@@ -8,7 +8,7 @@ const TAINTED_WINDOWS_SQL = `
     FROM vcs_monitoring_windows w
    WHERE w.workspace_id = $1
      AND w.status = 'complete'
-     AND w.inferred_outcome = 'HEALTHY'
+     AND w.inferred_outcome IN ('HEALTHY', 'NO_INCIDENT_FOUND')
      AND ($2::timestamptz IS NULL OR w.last_scanned_at::timestamptz >= $2::timestamptz)
      AND EXISTS (
        SELECT 1

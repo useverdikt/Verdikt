@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * vcsMonitor.js — post-deploy production health inference from VCS activity.
+ * vcsMonitor.js — post-deploy Git incident-response monitoring from VCS activity.
  *
  * Integrity-first rules (see vcsFindings.js):
  *   CONFIRMED (INCIDENT / DEGRADED):
@@ -10,6 +10,8 @@
  *     - Incident-labelled PR merged within the monitor window
  *   INVESTIGATING (no MISS alone):
  *     - Open incident/hotfix-labelled PR during window — not merged
+ *   NO_INCIDENT_FOUND (closed window, no Git findings):
+ *     - Recorded on the VCS window only; never ingested as production HEALTHY
  *   IGNORED:
  *     - Closed-unmerged labelled PRs
  */
@@ -250,10 +252,6 @@ async function scanWindow(window) {
   const signals = findingsToSignals(findings);
   const inferredOutcome = deriveInferredOutcome(signals, windowClosed);
 
-  if (windowClosed && inferredOutcome === "HEALTHY") {
-    signals.vcs_healthy = 1;
-  }
-
   if (!(await windowStillCurrent(release_id, monitoring_start))) return "superseded";
 
   if (shouldIngestSignals(signals, windowClosed)) {
@@ -261,7 +259,7 @@ async function scanWindow(window) {
     await ingestProductionSignals(release_id, workspace_id, signals, {
       source: "vcs_inference",
       idempotencyKey: vcsIngestKey(window, windowClosed),
-      metadata: { provider: cfg.provider, findings_summary: summary, integrity_model: "v2" }
+      metadata: { provider: cfg.provider, findings_summary: summary, integrity_model: "v3" }
     });
     console.log(`[vcs_monitor] ${release_id} → ${inferredOutcome} (${JSON.stringify(signals)})`);
   }

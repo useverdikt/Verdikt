@@ -11,7 +11,7 @@ export const ALIGNMENT_TABLE_HEADERS = [
   {
     key: "drivers",
     label: "Outcome drivers",
-    title: "Signals or rules that drove the prod outcome (incident criteria that fired, or a clean VCS window)"
+    title: "Signals or rules that drove the prod outcome (breached criteria, runtime telemetry, or VCS incident findings)"
   },
   { key: "alignment", label: "Alignment", title: "Whether the pre-ship recommendation matched what happened in prod" },
   { key: "incident", label: "Incident" }
@@ -111,28 +111,24 @@ export function formatOutcomeDrivers({ outcome_criteria = [], actual_outcome, si
     };
   }
 
-  if (actual_outcome === "HEALTHY" && vcsHealthy && vcsReverts === 0 && vcsHotfixes === 0 && vcsIncidents === 0) {
+  if (actual_outcome === "UNKNOWN" && (vcsHealthy || hasVcsObservation) && vcsReverts === 0 && vcsHotfixes === 0 && vcsIncidents === 0) {
     return {
-      text: "Clean monitoring window — no reverts/hotfixes",
+      text: "No Git incident found — no runtime health telemetry",
       expandable: true,
       detailKind: "vcs_clean"
     };
   }
 
-  if (actual_outcome === "HEALTHY" && hasVcsObservation) {
+  if (actual_outcome === "HEALTHY") {
     return {
-      text: "No incident criteria met",
-      expandable: true,
-      detailKind: "vcs_summary"
+      text: "Runtime telemetry within healthy thresholds",
+      expandable: hasVcsObservation,
+      detailKind: hasVcsObservation ? "vcs_summary" : "none"
     };
   }
 
-  if (actual_outcome === "HEALTHY") {
-    return { text: "No incident criteria met", expandable: false, detailKind: "none" };
-  }
-
   if (actual_outcome === "UNKNOWN") {
-    return { text: "Insufficient post-deploy data", expandable: false, detailKind: "none" };
+    return { text: "Insufficient runtime telemetry", expandable: false, detailKind: "none" };
   }
 
   return { text: "No incident criteria met", expandable: false, detailKind: "none" };

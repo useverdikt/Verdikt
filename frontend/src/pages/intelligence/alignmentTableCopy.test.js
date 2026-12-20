@@ -16,10 +16,10 @@ describe("formatOutcomeDrivers", () => {
     expect(out.expandable).toBe(true);
   });
 
-  it("shows clean VCS window when vcs_healthy observed with no findings", () => {
+  it("describes silent VCS window as no Git incident found rather than healthy production", () => {
     const out = formatOutcomeDrivers({
       outcome_criteria: [],
-      actual_outcome: "HEALTHY",
+      actual_outcome: "UNKNOWN",
       signal_deltas: {
         vcs_healthy: { post: 1 },
         vcs_reverts: { post: 0 },
@@ -27,7 +27,8 @@ describe("formatOutcomeDrivers", () => {
         vcs_incident_prs: { post: 0 }
       }
     });
-    expect(out.text).toBe("Clean monitoring window — no reverts/hotfixes");
+    expect(out.text).toBe("No Git incident found — no runtime health telemetry");
+    expect(out.text.toLowerCase()).not.toContain("healthy production");
     expect(out.expandable).toBe(true);
   });
 
@@ -41,13 +42,22 @@ describe("formatOutcomeDrivers", () => {
     expect(out.text).toContain("not merged");
   });
 
-  it("shows generic healthy copy when no VCS marker present", () => {
+  it("shows runtime telemetry copy when valid runtime evidence established HEALTHY", () => {
     const out = formatOutcomeDrivers({
       outcome_criteria: [],
       actual_outcome: "HEALTHY",
       signal_deltas: { accuracy: { post: 91 } }
     });
-    expect(out.text).toBe("No incident criteria met");
+    expect(out.text).toBe("Runtime telemetry within healthy thresholds");
+  });
+
+  it("shows insufficient runtime telemetry when UNKNOWN has no VCS findings", () => {
+    const out = formatOutcomeDrivers({
+      outcome_criteria: [],
+      actual_outcome: "UNKNOWN",
+      signal_deltas: { queue_depth: { post: 12 } }
+    });
+    expect(out.text).toBe("Insufficient runtime telemetry");
   });
 });
 
