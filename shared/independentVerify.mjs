@@ -198,7 +198,20 @@ export function verifyAnchorAgainstChain(anchor, chainResult, { requireSignature
   if (anchor.schema && anchor.schema !== ANCHOR_SCHEMA) {
     errors.push("unknown_anchor_schema");
   }
-  if (!chainResult?.valid) errors.push("chain_invalid");
+  const hashesOk =
+    chainResult?.hashes_valid !== undefined ? chainResult.hashes_valid === true : chainResult?.valid === true;
+  const dagOk =
+    chainResult?.dag_valid !== undefined ? chainResult.dag_valid === true : chainResult?.valid === true;
+  if (!hashesOk) errors.push("chain_hashes_invalid");
+  if (!dagOk) errors.push("chain_dag_invalid");
+  if (!chainResult?.valid || !hashesOk || !dagOk) errors.push("chain_invalid");
+  if (
+    anchor.tip_event_id != null &&
+    chainResult?.tip_event_id != null &&
+    String(anchor.tip_event_id) !== String(chainResult.tip_event_id)
+  ) {
+    errors.push("anchor_tip_event_id_mismatch");
+  }
   if (!anchor.tip_row_hash) {
     if (chainResult?.tip_row_hash) errors.push("anchor_tip_missing");
   } else if (chainResult?.tip_row_hash && anchor.tip_row_hash !== chainResult.tip_row_hash) {

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { C } from "../../../theme/tokens.js";
 import { apiGet } from "../../../lib/apiClient.js";
+import { summarizeAuditIntegrity } from "../../../lib/auditIntegrityDisplay.js";
 import { handleActivatableKeyDown } from "../../../lib/keyboardActivate.js";
 
 function AuditIntegrityBadge({ wsId, wsReady }) {
@@ -23,12 +24,16 @@ function AuditIntegrityBadge({ wsId, wsReady }) {
 
   if (!wsReady || !integrity) return null;
 
-  const issueCount =
-    (integrity.tampered?.length || 0) +
-    (integrity.broken_chain?.length || 0) +
-    (integrity.missing_hash?.length || 0);
-  const ok = integrity.valid !== false && issueCount === 0;
-  const verified = Number(integrity.ok || 0);
+  const summary = summarizeAuditIntegrity(integrity);
+  if (!summary) return null;
+
+  const color =
+    summary.tone === "valid_linear"
+      ? C.green
+      : summary.tone === "valid_dag_forked"
+        ? C.amber
+        : C.red;
+  const icon = summary.tone === "valid_linear" ? "✓" : summary.tone === "valid_dag_forked" ? "⑂" : "!";
 
   return (
     <div
@@ -39,19 +44,15 @@ function AuditIntegrityBadge({ wsId, wsReady }) {
         marginTop: 10,
         padding: "6px 10px",
         borderRadius: 8,
-        border: `1px solid ${ok ? C.green + "44" : C.red + "44"}`,
-        background: ok ? C.green + "12" : C.red + "12",
+        border: `1px solid ${color}44`,
+        background: `${color}12`,
         fontFamily: C.mono,
         fontSize: 11,
-        color: ok ? C.green : C.red
+        color
       }}
     >
-      <span>{ok ? "✓" : "!"}</span>
-      <span>
-        {ok
-          ? `Audit integrity verified (${verified} events)`
-          : `Integrity alert — ${issueCount} issue${issueCount === 1 ? "" : "s"}`}
-      </span>
+      <span>{icon}</span>
+      <span>{summary.badgeText}</span>
     </div>
   );
 }

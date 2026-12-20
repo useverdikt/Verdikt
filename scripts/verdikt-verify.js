@@ -43,8 +43,10 @@ The cert command checks:
   2. Frozen evidence hash (thresholds + signals)
   3. Engine replay: those inputs + this engine version = the recorded verdict
 
-The chain command recomputes the hash chain. If an anchor file is supplied,
-it also checks the signed tip and any external witness receipt.
+The chain command recomputes the audit hash DAG (supporting both Node and
+historical PostgreSQL json_build_object canonical formats, and distinguishing
+authentic DAG forks from tampering). If an anchor file is supplied, it also
+checks the signed tip, DAG-wide event count, and any external witness receipt.
 `);
 }
 

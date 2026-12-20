@@ -2,14 +2,25 @@
 
 /**
  * auditIntegrity.js
- * Append-only audit log with per-workspace hash chain.
+ * Append-only audit log with per-workspace hash chain / DAG verification.
+ *
+ * Write path (`computeAuditChainFields`) remains Node-only and serialised per
+ * workspace via `pg_advisory_xact_lock(hashtext(workspace_id))`.
+ *
+ * Read path (`verifyAuditIntegrity`) delegates directly to `@useverdikt/shared/auditChain`
+ * so server verification and offline verification behave identically.
  */
 
 const { queryAll, transaction } = require("../database");
 const {
   GENESIS,
+  HASH_FORMAT_NODE,
+  HASH_FORMAT_POSTGRES,
   canonicalAuditPayload,
-  computeAuditRowHash
+  computeAuditRowHash,
+  canonicalAuditPayloadPostgres,
+  computeAuditRowHashPostgres,
+  verifyAuditExportChain
 } = require("@useverdikt/shared/auditChain");
 
 /**
@@ -52,81 +63,91 @@ async function computeAuditChainFields(workspaceId, row, tx = null) {
 
 /**
  * Read-only integrity verification. Never mutates rows.
+ * Uses the shared cryptographic DAG verifier so server and offline CLI agree.
  */
 async function verifyAuditIntegrity(workspaceId = null) {
-  const rows = workspaceId
-    ? await queryAll("SELECT * FROM audit_events WHERE workspace_id = $1 ORDER BY id ASC", [workspaceId])
-    : await queryAll("SELECT * FROM audit_events ORDER BY workspace_id ASC, id ASC");
+  if (workspaceId != null) {
+    const rows = await queryAll(
+      "SELECT * FROM audit_events WHERE workspace_id = $1 ORDER BY id ASC",
+      [workspaceId]
+    );
+    return verifyAuditExportChain(rows, { expectedWorkspaceId: workspaceId });
+  }
 
-  let ok = 0;
+  const rows = await queryAll(
+    "SELECT * FROM audit_events ORDER BY workspace_id ASC, id ASC"
+  );
+  const byWorkspace = new Map();
+  for (const row of rows) {
+    const ws = row.workspace_id || "__unknown__";
+    if (!byWorkspace.has(ws)) byWorkspace.set(ws, []);
+    byWorkspace.get(ws).push(row);
+  }
+
+  const workspaces = [];
   const tampered = [];
   const missing_hash = [];
   const broken_chain = [];
-  let expectedPrev = GENESIS;
-  let currentWorkspace = null;
+  const duplicate_hashes = [];
+  const forks = [];
+  const off_canonical_path_ids = [];
+  const hash_formats = {
+    [HASH_FORMAT_POSTGRES]: 0,
+    [HASH_FORMAT_NODE]: 0
+  };
+  let total = 0;
+  let ok = 0;
+  let hashes_valid = true;
+  let dag_valid = true;
+  let linear_chain = true;
 
-  for (const row of rows) {
-    if (workspaceId == null && row.workspace_id !== currentWorkspace) {
-      currentWorkspace = row.workspace_id;
-      expectedPrev = GENESIS;
+  for (const [ws, wsRows] of byWorkspace.entries()) {
+    const res = verifyAuditExportChain(wsRows, { expectedWorkspaceId: ws });
+    workspaces.push({ workspace_id: ws, ...res });
+    total += res.total;
+    ok += res.ok;
+    tampered.push(...res.tampered);
+    missing_hash.push(...res.missing_hash);
+    broken_chain.push(...res.broken_chain);
+    duplicate_hashes.push(...res.duplicate_hashes);
+    forks.push(...res.forks);
+    for (const id of res.off_canonical_path_ids) {
+      off_canonical_path_ids.push(id);
     }
-
-    if (!row.row_hash) {
-      missing_hash.push({
-        id: row.id,
-        workspace_id: row.workspace_id,
-        event_type: row.event_type,
-        created_at: row.created_at,
-        reason: "missing_row_hash"
-      });
-      expectedPrev = row.row_hash || expectedPrev;
-      continue;
-    }
-
-    const rowPrev = row.prev_hash || GENESIS;
-    if (rowPrev !== expectedPrev) {
-      broken_chain.push({
-        id: row.id,
-        workspace_id: row.workspace_id,
-        event_type: row.event_type,
-        created_at: row.created_at,
-        expected_prev_hash: expectedPrev,
-        actual_prev_hash: rowPrev,
-        reason: "chain_break"
-      });
-    }
-
-    const expectedHash = computeAuditRowHash(row, rowPrev);
-    if (expectedHash !== row.row_hash) {
-      tampered.push({
-        id: row.id,
-        workspace_id: row.workspace_id,
-        release_id: row.release_id,
-        event_type: row.event_type,
-        created_at: row.created_at,
-        reason: "hash_mismatch"
-      });
-    } else {
-      ok++;
-    }
-
-    expectedPrev = row.row_hash;
+    hash_formats[HASH_FORMAT_POSTGRES] += res.hash_formats[HASH_FORMAT_POSTGRES] || 0;
+    hash_formats[HASH_FORMAT_NODE] += res.hash_formats[HASH_FORMAT_NODE] || 0;
+    if (!res.hashes_valid) hashes_valid = false;
+    if (!res.dag_valid) dag_valid = false;
+    if (!res.linear_chain) linear_chain = false;
   }
 
+  const valid = hashes_valid && dag_valid;
   return {
-    total: rows.length,
+    valid,
+    hashes_valid,
+    dag_valid,
+    linear_chain,
+    total,
     ok,
     tampered,
     missing_hash,
     broken_chain,
-    valid: tampered.length === 0 && missing_hash.length === 0 && broken_chain.length === 0
+    duplicate_hashes,
+    forks,
+    off_canonical_path_ids,
+    hash_formats,
+    workspaces
   };
 }
 
 module.exports = {
   GENESIS,
+  HASH_FORMAT_NODE,
+  HASH_FORMAT_POSTGRES,
   computeAuditRowHash,
+  computeAuditRowHashPostgres,
   computeAuditChainFields,
   verifyAuditIntegrity,
-  canonicalAuditPayload
+  canonicalAuditPayload,
+  canonicalAuditPayloadPostgres
 };
