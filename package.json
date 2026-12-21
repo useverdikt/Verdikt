@@ -58,11 +58,11 @@
     "qs": "6.17.1",
     "joi": "18.3.2",
     "zod": "4.6.7",
-    "vite": "8.4.2"
+    "vite": "8.4.4"
   },
   "devDependencies": {
     "brace-expansion": "1.1.21",
     "js-yaml": "4.3.3",
-    "vite": "8.4.2"
+    "vite": "8.4.4"
   }
 }
