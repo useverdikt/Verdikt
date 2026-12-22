@@ -196,7 +196,7 @@ export default memo(function EuAiActPage() {
               {CONTACT_EMAIL}
             </a>
           </div>
-          <div className="footer-copy">© 2026 Verdikt · Evidence, not hope</div>
+          <div className="footer-copy" data-runloom-proof="eu-ai-act">© 2026 Verdikt · Evidence, not hope</div>
         </div>
       </footer>
     </div>
