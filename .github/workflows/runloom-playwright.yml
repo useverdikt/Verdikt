@@ -39,7 +39,7 @@ jobs:
       TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/verdikt_test
       GEMINI_API_KEY: unit-test-stub-gemini-key-not-for-production-use
       GEMINI_LIVE_TEST: "0"
-      RUNLOOM_SHA: f2f5313e30bf80b22c8dcb01e6cc6151f13b739f
+      RUNLOOM_SHA: 70a6afcfce4ec77ed11665a578a8fe5a7934bd72
     steps:
       - uses: actions/checkout@v7
         with:
@@ -113,7 +113,7 @@ jobs:
     needs: select-and-run
     if: always()
     env:
-      RUNLOOM_SHA: f2f5313e30bf80b22c8dcb01e6cc6151f13b739f
+      RUNLOOM_SHA: 70a6afcfce4ec77ed11665a578a8fe5a7934bd72
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
