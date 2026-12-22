@@ -1,0 +1,58 @@
+# Collects a backend coverage map on main. Does not change required checks.
+name: Runloom backend coverage
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    name: Runloom backend coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: verdikt_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d verdikt_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/verdikt_test
+      TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/verdikt_test
+      GEMINI_API_KEY: unit-test-stub-gemini-key-not-for-production-use
+      GEMINI_LIVE_TEST: "0"
+      RUNLOOM_SHA: 5e25d0a33ca083cad1be5306702136ff683d1b54
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Check out pinned Runloom mirror
+        uses: actions/checkout@v7
+        with:
+          repository: useverdikt/Runloom
+          ref: ${{ env.RUNLOOM_SHA }}
+          path: .runloom
+      - run: npm ci --ignore-workspaces
+        working-directory: backend
+      - name: Collect backend coverage
+        run: node .runloom/src/cli.js collect --repo "$GITHUB_WORKSPACE" --suite backend --out "$GITHUB_WORKSPACE/runloom-coverage.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: runloom-backend-coverage-${{ github.sha }}
+          path: runloom-coverage.json
+          retention-days: 30
