@@ -2,7 +2,7 @@ import shared from "@shared/config.json";
 import { C } from "../../theme/tokens.js";
 import { normalizeReleaseStatus, UI_RELEASE_STATUS } from "../../lib/releaseStatus.js";
 
-// Re-exported from dedicated modules so all existing callers keep working unchanged.
+// Re-exported from dedicated modules so existing callers keep working unchanged.
 export {
   formatAuditTsFromIso, humanizeAuditEventType, auditDetailsToDetailString, mapWorkspaceAuditEventsToLog
 } from "../../lib/auditLogUtils.js";
