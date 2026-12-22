@@ -1,0 +1,495 @@
+# Selects and executes backend, Vitest, and Playwright suites. Non-blocking.
+# Does not change ci.yml or required checks.
+name: Runloom
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+
+concurrency:
+  group: runloom-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  backend-select:
+    name: Runloom selected backend tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: verdikt_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d verdikt_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/verdikt_test
+      TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/verdikt_test
+      GEMINI_API_KEY: unit-test-stub-gemini-key-not-for-production-use
+      GEMINI_LIVE_TEST: "0"
+      RUNLOOM_SHA: b6f971724fe6f3a5f3d44a63497c3e3d873fea79
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Check out pinned Runloom mirror
+        uses: actions/checkout@v7
+        with:
+          repository: useverdikt/Runloom
+          ref: ${{ env.RUNLOOM_SHA }}
+          path: .runloom
+      - name: Restore base coverage map
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p .runloom-out
+          artifact_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=runloom-backend-coverage-${BASE_SHA}&per_page=1" --jq '.artifacts[0].id // empty')"
+          if [ -n "$artifact_id" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > .runloom-out/coverage.zip
+            unzip -o .runloom-out/coverage.zip -d .runloom-out
+            mv .runloom-out/runloom-coverage.json .runloom-out/coverage.json
+          else
+            echo "No coverage map for ${BASE_SHA}."
+          fi
+      - name: Select backend tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
+          coverage_args=()
+          if [ -f .runloom-out/coverage.json ]; then
+            coverage_args=(--coverage .runloom-out/coverage.json)
+          fi
+          node .runloom/src/cli.js select --repo "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$HEAD_SHA" --out .runloom-out/selection "${coverage_args[@]}"
+      - run: npm ci --ignore-workspaces
+        working-directory: backend
+      - name: Execute selected backend tests
+        id: selected
+        continue-on-error: true
+        run: node .runloom/src/cli.js run-selected --repo "$GITHUB_WORKSPACE" --selection .runloom-out/selection/report.json --out .runloom-out/selected-result.json
+      - name: Record selected execution failure
+        if: steps.selected.outcome == 'failure'
+        run: |
+          echo "Selected backend tests failed."
+          exit 1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: runloom-selection-${{ github.event.pull_request.head.sha }}
+          path: .runloom-out
+          include-hidden-files: true
+          retention-days: 30
+
+  vitest-select:
+    name: Runloom selected Vitest tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUNLOOM_SHA: b6f971724fe6f3a5f3d44a63497c3e3d873fea79
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Check out pinned Runloom mirror
+        uses: actions/checkout@v7
+        with:
+          repository: useverdikt/Runloom
+          ref: ${{ env.RUNLOOM_SHA }}
+          path: .runloom
+      - name: Restore base coverage map
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p .runloom-out
+          artifact_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=runloom-vitest-coverage-${BASE_SHA}&per_page=1" --jq '.artifacts[0].id // empty')"
+          if [ -n "$artifact_id" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > .runloom-out/coverage.zip
+            unzip -o .runloom-out/coverage.zip -d .runloom-out
+            mv .runloom-out/runloom-coverage.json .runloom-out/coverage.json
+          else
+            echo "No coverage map for ${BASE_SHA}."
+          fi
+      - name: Select Vitest tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
+          coverage_args=()
+          if [ -f .runloom-out/coverage.json ]; then
+            coverage_args=(--coverage .runloom-out/coverage.json)
+          fi
+          node .runloom/src/cli.js select --repo "$GITHUB_WORKSPACE" --suite vitest --base "$BASE_SHA" --head "$HEAD_SHA" --out .runloom-out/selection "${coverage_args[@]}"
+      - run: npm ci --ignore-workspaces
+        working-directory: frontend
+      - name: Execute selected Vitest tests
+        id: selected
+        continue-on-error: true
+        run: node .runloom/src/cli.js run-selected --repo "$GITHUB_WORKSPACE" --selection .runloom-out/selection/report.json --out .runloom-out/selected-result.json
+      - name: Record selected execution failure
+        if: steps.selected.outcome == 'failure'
+        run: |
+          echo "Selected Vitest tests failed."
+          exit 1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: runloom-vitest-selection-${{ github.event.pull_request.head.sha }}
+          path: .runloom-out
+          include-hidden-files: true
+          retention-days: 30
+
+  playwright-select:
+    name: Runloom selected Playwright specs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: verdikt_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d verdikt_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CI: true
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/verdikt_test
+      TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/verdikt_test
+      GEMINI_API_KEY: unit-test-stub-gemini-key-not-for-production-use
+      GEMINI_LIVE_TEST: "0"
+      RUNLOOM_SHA: b6f971724fe6f3a5f3d44a63497c3e3d873fea79
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Check out pinned Runloom mirror
+        uses: actions/checkout@v7
+        with:
+          repository: useverdikt/Runloom
+          ref: ${{ env.RUNLOOM_SHA }}
+          path: .runloom
+      - name: Restore base coverage map
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p .runloom-out
+          artifact_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=runloom-playwright-coverage-${BASE_SHA}&per_page=1" --jq '.artifacts[0].id // empty')"
+          if [ -n "$artifact_id" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" > .runloom-out/coverage.zip
+            unzip -o .runloom-out/coverage.zip -d .runloom-out
+            mv .runloom-out/runloom-coverage.json .runloom-out/coverage.json
+          else
+            echo "No coverage map for ${BASE_SHA}."
+          fi
+      - name: Select Playwright specs
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
+          coverage_args=()
+          if [ -f .runloom-out/coverage.json ]; then
+            coverage_args=(--coverage .runloom-out/coverage.json)
+          fi
+          node .runloom/src/cli.js select --repo "$GITHUB_WORKSPACE" --suite playwright --base "$BASE_SHA" --head "$HEAD_SHA" --out .runloom-out/selection "${coverage_args[@]}"
+      - name: Install workspace dependencies
+        run: npm ci
+      - name: Verify PostgreSQL connectivity for backend
+        working-directory: backend
+        run: |
+          node -e "const { Client } = require('pg'); (async () => { const c = new Client({ connectionString: process.env.DATABASE_URL }); await c.connect(); const r = await c.query('select 1 as ok'); console.log('postgres ok:', r.rows[0].ok); await c.end(); })().catch((e) => { console.error(e); process.exit(1); });"
+      - name: Install Playwright Chromium (system deps + browser)
+        run: npm exec -w verdikt-frontend -- playwright install chromium --with-deps
+      - name: Execute selected Playwright specs
+        id: selected
+        continue-on-error: true
+        run: node .runloom/src/cli.js run-selected --repo "$GITHUB_WORKSPACE" --selection .runloom-out/selection/report.json --out .runloom-out/selected-result.json
+      - name: Record selected execution failure
+        if: steps.selected.outcome == 'failure'
+        run: |
+          echo "Selected Playwright specs failed."
+          exit 1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: runloom-playwright-selection-${{ github.event.pull_request.head.sha }}
+          path: .runloom-out
+          include-hidden-files: true
+          retention-days: 30
+
+  backend-compare:
+    name: Runloom backend comparison
+    runs-on: ubuntu-latest
+    needs: backend-select
+    if: always()
+    env:
+      RUNLOOM_SHA: b6f971724fe6f3a5f3d44a63497c3e3d873fea79
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Check out pinned Runloom mirror
+        uses: actions/checkout@v7
+        with:
+          repository: useverdikt/Runloom
+          ref: ${{ env.RUNLOOM_SHA }}
+          path: .runloom
+      - uses: actions/download-artifact@v7
+        id: download
+        continue-on-error: true
+        with:
+          name: runloom-selection-${{ github.event.pull_request.head.sha }}
+          path: .runloom-out
+      - name: Compare with the matching CI run
+        if: steps.download.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          node .runloom/src/cli.js compare-ci \
+            --selection .runloom-out/selection/report.json \
+            --selected .runloom-out/selected-result.json \
+            --owner "${GITHUB_REPOSITORY_OWNER}" \
+            --repo-name "${GITHUB_REPOSITORY#*/}" \
+            --head-sha "$HEAD_SHA" \
+            --out .runloom-out/comparison
+      - name: Record missing backend comparison
+        if: steps.download.outcome != 'success'
+        run: |
+          echo "Backend selection artifact was unavailable."
+          exit 1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: runloom-backend-comparison-${{ github.event.pull_request.head.sha }}
+          path: .runloom-out/comparison/report.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  vitest-compare:
+    name: Runloom Vitest comparison
+    runs-on: ubuntu-latest
+    needs: vitest-select
+    if: always()
+    env:
+      RUNLOOM_SHA: b6f971724fe6f3a5f3d44a63497c3e3d873fea79
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Check out pinned Runloom mirror
+        uses: actions/checkout@v7
+        with:
+          repository: useverdikt/Runloom
+          ref: ${{ env.RUNLOOM_SHA }}
+          path: .runloom
+      - uses: actions/download-artifact@v7
+        id: download
+        continue-on-error: true
+        with:
+          name: runloom-vitest-selection-${{ github.event.pull_request.head.sha }}
+          path: .runloom-out
+      - name: Compare with the matching CI run
+        if: steps.download.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          node .runloom/src/cli.js compare-ci \
+            --selection .runloom-out/selection/report.json \
+            --selected .runloom-out/selected-result.json \
+            --owner "${GITHUB_REPOSITORY_OWNER}" \
+            --repo-name "${GITHUB_REPOSITORY#*/}" \
+            --head-sha "$HEAD_SHA" \
+            --out .runloom-out/comparison
+      - name: Record missing Vitest comparison
+        if: steps.download.outcome != 'success'
+        run: |
+          echo "Vitest selection artifact was unavailable."
+          exit 1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: runloom-vitest-comparison-${{ github.event.pull_request.head.sha }}
+          path: .runloom-out/comparison/report.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  playwright-compare:
+    name: Runloom Playwright comparison
+    runs-on: ubuntu-latest
+    needs: playwright-select
+    if: always()
+    env:
+      RUNLOOM_SHA: b6f971724fe6f3a5f3d44a63497c3e3d873fea79
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Check out pinned Runloom mirror
+        uses: actions/checkout@v7
+        with:
+          repository: useverdikt/Runloom
+          ref: ${{ env.RUNLOOM_SHA }}
+          path: .runloom
+      - uses: actions/download-artifact@v7
+        id: download
+        continue-on-error: true
+        with:
+          name: runloom-playwright-selection-${{ github.event.pull_request.head.sha }}
+          path: .runloom-out
+      - name: Compare with the matching CI run
+        if: steps.download.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          node .runloom/src/cli.js compare-ci \
+            --selection .runloom-out/selection/report.json \
+            --selected .runloom-out/selected-result.json \
+            --owner "${GITHUB_REPOSITORY_OWNER}" \
+            --repo-name "${GITHUB_REPOSITORY#*/}" \
+            --head-sha "$HEAD_SHA" \
+            --out .runloom-out/comparison
+      - name: Record missing Playwright comparison
+        if: steps.download.outcome != 'success'
+        run: |
+          echo "Playwright selection artifact was unavailable."
+          exit 1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: runloom-playwright-comparison-${{ github.event.pull_request.head.sha }}
+          path: .runloom-out/comparison/report.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    name: Runloom comparison
+    runs-on: ubuntu-latest
+    needs:
+      - backend-select
+      - vitest-select
+      - playwright-select
+      - backend-compare
+      - vitest-compare
+      - playwright-compare
+    if: always()
+    env:
+      RUNLOOM_SHA: b6f971724fe6f3a5f3d44a63497c3e3d873fea79
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Check out pinned Runloom mirror
+        uses: actions/checkout@v7
+        with:
+          repository: useverdikt/Runloom
+          ref: ${{ env.RUNLOOM_SHA }}
+          path: .runloom
+      - uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: runloom-backend-comparison-${{ github.event.pull_request.head.sha }}
+          path: .runloom-results/backend
+      - uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: runloom-vitest-comparison-${{ github.event.pull_request.head.sha }}
+          path: .runloom-results/vitest
+      - uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: runloom-playwright-comparison-${{ github.event.pull_request.head.sha }}
+          path: .runloom-results/playwright
+      - name: Write consolidated report
+        env:
+          BACKEND_SELECT: ${{ needs.backend-select.result }}
+          BACKEND_COMPARE: ${{ needs.backend-compare.result }}
+          VITEST_SELECT: ${{ needs.vitest-select.result }}
+          VITEST_COMPARE: ${{ needs.vitest-compare.result }}
+          PLAYWRIGHT_SELECT: ${{ needs.playwright-select.result }}
+          PLAYWRIGHT_COMPARE: ${{ needs.playwright-compare.result }}
+        run: |
+          set -euo pipefail
+          mkdir -p .runloom-results
+          cat > .runloom-results/jobs.json <<EOF
+          {
+            "backend": { "select": "${BACKEND_SELECT}", "compare": "${BACKEND_COMPARE}" },
+            "vitest": { "select": "${VITEST_SELECT}", "compare": "${VITEST_COMPARE}" },
+            "playwright": { "select": "${PLAYWRIGHT_SELECT}", "compare": "${PLAYWRIGHT_COMPARE}" }
+          }
+          EOF
+          node .runloom/src/cli.js report-ci \
+            --backend .runloom-results/backend/report.json \
+            --vitest .runloom-results/vitest/report.json \
+            --playwright .runloom-results/playwright/report.json \
+            --jobs .runloom-results/jobs.json \
+            --out .runloom-results/report.md
+      - name: Update the Runloom pull request comment
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ ! -f .runloom-results/report.md ]; then
+            echo "No consolidated report was produced."
+            exit 1
+          fi
+          comment_id="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.body | contains("<!-- runloom-ci-report -->")) | .id' | tail -n 1)"
+          if [ -n "$comment_id" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" -F body=@.runloom-results/report.md
+          else
+            gh pr comment "$PR_NUMBER" --body-file .runloom-results/report.md
+          fi
