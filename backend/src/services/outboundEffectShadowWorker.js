@@ -1,4 +1,5 @@
 "use strict";
+// Runloom selection proof. Close this pull request without merging.
 
 const crypto = require("crypto");
 const { transaction, queryOne, run } = require("../database");
