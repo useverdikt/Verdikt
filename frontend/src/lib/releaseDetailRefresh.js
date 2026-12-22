@@ -7,7 +7,7 @@ import { workspaceKeys } from "../queries/workspaceKeys.js";
 /** Whether a release row still needs summary hydration (signals for trends/list). */
 export function isSummaryPending(release) {
   if (!release?.backendReleaseId) return false;
-  if (release.summaryLoaded || release.detailLoaded) return false;
+  if (release.summaryLoaded === true || release.detailLoaded === true) return false;
   return !Object.values(release.signals || {}).some((v) => v != null);
 }
 
