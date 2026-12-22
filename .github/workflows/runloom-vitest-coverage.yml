@@ -1,0 +1,40 @@
+# Collects a Vitest coverage map on main. Does not change required checks.
+name: Runloom Vitest coverage
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    name: Runloom Vitest coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUNLOOM_SHA: 4d75ff7ef4215740a2a8ed69bd49cd57c7921b56
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Check out pinned Runloom mirror
+        uses: actions/checkout@v7
+        with:
+          repository: useverdikt/Runloom
+          ref: ${{ env.RUNLOOM_SHA }}
+          path: .runloom
+      - run: npm ci --ignore-workspaces
+        working-directory: frontend
+      - name: Collect Vitest coverage
+        run: node .runloom/src/cli.js collect --repo "$GITHUB_WORKSPACE" --suite vitest --out "$GITHUB_WORKSPACE/runloom-coverage.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: runloom-vitest-coverage-${{ github.sha }}
+          path: runloom-coverage.json
+          retention-days: 30
