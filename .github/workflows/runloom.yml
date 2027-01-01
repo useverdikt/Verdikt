@@ -278,7 +278,7 @@ jobs:
           repository: useverdikt/Runloom
           ref: ${{ env.RUNLOOM_SHA }}
           path: .runloom
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         id: download
         continue-on-error: true
         with:
@@ -329,7 +329,7 @@ jobs:
           repository: useverdikt/Runloom
           ref: ${{ env.RUNLOOM_SHA }}
           path: .runloom
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         id: download
         continue-on-error: true
         with:
@@ -380,7 +380,7 @@ jobs:
           repository: useverdikt/Runloom
           ref: ${{ env.RUNLOOM_SHA }}
           path: .runloom
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         id: download
         continue-on-error: true
         with:
@@ -437,17 +437,17 @@ jobs:
           repository: useverdikt/Runloom
           ref: ${{ env.RUNLOOM_SHA }}
           path: .runloom
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: runloom-backend-comparison-${{ github.event.pull_request.head.sha }}
           path: .runloom-results/backend
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: runloom-vitest-comparison-${{ github.event.pull_request.head.sha }}
           path: .runloom-results/vitest
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: runloom-playwright-comparison-${{ github.event.pull_request.head.sha }}
