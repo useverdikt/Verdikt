@@ -53,7 +53,7 @@ jobs:
       GEMINI_API_KEY: unit-test-stub-gemini-key-not-for-production-use
       GEMINI_LIVE_TEST: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -120,14 +120,14 @@ jobs:
       pull-requests: write
     steps:
       - name: Base branch checkout (trusted)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: trusted
           persist-credentials: false
 
       - name: Pull request checkout (data only; nothing in it is executed)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: pr
